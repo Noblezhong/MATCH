@@ -88,7 +88,7 @@ def detect_method(path: Path, invalid: list[int]) -> str:
         if record is None:
             invalid.append(line_number)
             continue
-        if record.get("evaluation_method") in ("stopgo", "continuous", "random"):
+        if record.get("evaluation_method") in ("stopgo", "continuous", "random", "rule"):
             return record["evaluation_method"]
         sample += 1
         if sample > 500:
@@ -355,6 +355,7 @@ def extract_rule(path: Path, invalid: list[int]) -> tuple[dict, dict, int]:
     terminals: dict[str, dict] = {}
     shifts: dict[str, list[tuple[float, float]]] = defaultdict(list)
     hover_wait_ms: dict[str, float] = defaultdict(float)
+    flight_ms: dict[str, float] = defaultdict(float)
     records = 0
 
     for line_number, record in _jsonl_records(path):
@@ -379,6 +380,8 @@ def extract_rule(path: Path, invalid: list[int]) -> tuple[dict, dict, int]:
             hover = _number(record, "hover_wait_ms", 0.0)
             if hover > 0:
                 hover_wait_ms[ep] += hover
+        if kind == "execution":
+            flight_ms[ep] += _number(record, "action_eval_time_ms", _number(record, "action_sim_time_ms", 0.0))
         if kind == "decision":
             time_ms = _number(record, "action_age_ms")
             state_m = _number(record, "state_drift_m")
@@ -386,7 +389,7 @@ def extract_rule(path: Path, invalid: list[int]) -> tuple[dict, dict, int]:
                 shifts[ep].append((time_ms / 1000.0, state_m))
 
     events = {
-        ep: {"shifts": shifts[ep], "wait_ms": hover_wait_ms[ep]}
+        ep: {"shifts": shifts[ep], "wait_ms": hover_wait_ms[ep], "flight_ms": flight_ms[ep]}
         for ep in terminals
     }
     return terminals, events, records

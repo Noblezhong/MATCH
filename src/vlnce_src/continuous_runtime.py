@@ -311,7 +311,11 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
         with self._changed:
             return self._take_ready()
 
-    def retry_expired(self):
+    def has_applicable_inflight(self):
+        with self._changed:
+            return any(job.snapshot.request_id > self._latest_applied_id for job in self.jobs)
+
+    def retry_expired(self, *, replacement_submitted=False):
         with self._changed:
             now = self.clock.now_ms
             expired = [
@@ -325,7 +329,7 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
                 record_type='request_timeout', request_id=job.snapshot.request_id,
                 submitted_after_exec_step=self.control_step(), **self.clock.metadata(),
             ))
-            if job.snapshot.request_id <= self._latest_applied_id:
+            if replacement_submitted or job.snapshot.request_id <= self._latest_applied_id:
                 continue
             obs = self.capture_observation(self.state, self.clock)
             if self.state.dones[0]:
@@ -374,7 +378,7 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
             self._worker.join()
 
 
-def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints=5, mode='continuous'):
+def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints=5, mode='continuous', *, rule_scheduler=None):
     from src.vlnce_src.continue_eval import ContinuousEpisodeState
     model_wrapper.eval()
     summaries = []
@@ -394,7 +398,7 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                     clock = FastEvalClock(bool(args.fast_eval), args.fast_eval_speedup)
                     clock.reset(eval_env.initial_obs_latency_ms)
                     bandwidth_trace.reset_for_episode(b['seq_name'])
-                    asynchronous = mode in ('continuous', 'random')
+                    asynchronous = mode in ('continuous', 'random', 'rule')
                     planner_type = NavigationEdgePlanner if asynchronous else AsyncEdgePlanner
                     planner = planner_type(model_wrapper, bandwidth_trace, enable_comm_delay, clock)
                     capture_request = capture_observation if asynchronous else capture
@@ -449,10 +453,42 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                     while not state.dones[0] and step < budget:
                         if mode != 'stopgo':
                             apply(planner.poll_result())
-                        planner.retry_expired()
+                        if mode != 'rule':
+                            planner.retry_expired()
                         if state.dones[0]:
                             break
-                        if mode == 'random':
+                        if mode == 'rule':
+                            remaining = len(traj) - index
+                            space_shift = float(np.linalg.norm(
+                                np.asarray(active.observation_pose) - state.current_sim_pose(),
+                            ))
+                            reason, move = rule_scheduler.decide(remaining, space_shift, index > 0)
+                            reuse = getattr(state, '_boundary_obs_ms', None)
+                            if reason:
+                                request(reason, reuse)
+                            if state.dones[0]:
+                                break
+                            planner.retry_expired(replacement_submitted=reason is not None)
+                            if state.dones[0]:
+                                break
+                            if not move and not planner.has_applicable_inflight():
+                                reason = 'hover_refresh'
+                                request(reason, reuse)
+                            state._boundary_obs_ms = None
+                            if state.dones[0]:
+                                break
+                            action = 'CONTINUE' if move else 'STOP'
+                            action += '_AND_REQUEST' if reason else '_ONLY'
+                            write(dict(
+                                record_type='scheduler', scheduler_action=action,
+                                control_step=step, buffer_remaining=remaining,
+                                state_drift_m=space_shift, request_reason=reason,
+                                **clock.metadata(),
+                            ))
+                            if not move:
+                                wait()
+                                continue
+                        elif mode == 'random':
                             decision = scheduler.decide(max(0, len(traj) - index))
                             action = decision.action
                             if decision.request:
