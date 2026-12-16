@@ -429,7 +429,10 @@ class DRLSchedulerEnv(gym.Env):
         )
         snapshot.submitted_logical_ms = self.clock.now_ms if self.clock.enabled else None
         self.request_counter += 1
-        assert self.planner.submit(snapshot, observed_bw)
+        # Always start on the edge, even below the NCN threshold. Submission
+        # must also happen under python -O (assert expressions are removed).
+        if not self.planner.submit(snapshot, observed_bw):
+            raise RuntimeError("Initial edge request was rejected")
         wait_start = time.perf_counter()
         wait_logical_start = self.clock.now_ms
         result = self.planner.wait_result()

@@ -1,5 +1,6 @@
 """Logical-arrival ordered edge execution; scheduling policy belongs to callers."""
 import copy, json, math, time
+from bisect import bisect_left
 from threading import Condition, Lock, Thread
 from types import SimpleNamespace as NS
 import numpy as np
@@ -22,7 +23,13 @@ def capture_observation(state, clock):
 
 def _capture(state, clock, process_output):
     start = time.perf_counter()
-    process_output(state.eval_env.get_obs())
+    outputs = state.eval_env.get_obs()
+    captured_at = time.perf_counter()
+    state._last_capture_logical_ms = (
+        clock.now_ms + (captured_at - start) * 1000.0 if clock.enabled
+        else clock.logical_at_perf(captured_at)
+    )
+    process_output(outputs)
     state._last_capture_step = int(state.eval_env.sim_states[0].step)
     ms = (time.perf_counter() - start) * 1000
     clock.advance_blocking(ms)
@@ -64,6 +71,9 @@ class AsyncEdgePlanner:
         self.trace = bandwidth_trace
         self.enable = enable_comm_delay
         self.clock = clock
+        # TODO: revisit the 30 s retry fallback after baseline evaluation.
+        # Only live edge requests may retry. On TCM/NCN takeover retire old
+        # jobs before retry_expired() or wait_result() can resubmit them.
         self.timeout_ms = float(args.continuous_request_timeout_ms)
         self.jobs = []
         self.next_id = 0
@@ -76,17 +86,29 @@ class AsyncEdgePlanner:
         self.state = state
         self.record_event = record_event
 
-    def submit(self, snapshot, reason='periodic'):
-        start = self.clock.now_ms
+    def submit(self, snapshot, reason='periodic', *, bandwidth=None, submitted_ms=None):
+        start = self.clock.now_ms if submitted_ms is None else submitted_ms
         _, bits, mb = estimate_uplink_payload_bits_from_episodes([snapshot.episode])
-        bw = self.trace.bandwidth_at_ms(start)
+        bw = self.trace.bandwidth_at_ms(start) if bandwidth is None else bandwidth
         uplink = calculate_latency_ms(bits, bw) if self.enable else 0.0
+        # MATCH must send the initial request to the edge even through an outage.
+        # The upload starts when the trace next has capacity.
+        if reason == 'match_initial' and self.enable and bw == 0:
+            resume, resume_bps = self.trace.outage_resume_ms(start)
+            if not math.isfinite(resume):
+                raise RuntimeError('MATCH initial edge request cannot use an all-zero trace')
+            uplink = resume + calculate_latency_ms(bits, resume_bps)
+        if not hasattr(snapshot, 'observation_logical_ms'):
+            snapshot.observation_logical_ms = getattr(self.state, '_last_capture_logical_ms', start)
         snapshot.request_id = self.next_id
         self.next_id += 1
         snapshot.submitted_logical_ms = start
         snapshot.planner_started_logical_ms = start
-        self.jobs.append(NS(snapshot=snapshot, start=start, arrival=start + uplink, deadline=start + self.timeout_ms, bits=bits, mb=mb, bw=bw, uplink=uplink, result=None, started=False))
-        self.record_event(dict(record_type='request', request_id=snapshot.request_id, request_reason=reason, submitted_after_exec_step=snapshot.submitted_step, uplink_start_logical_ms=start, edge_arrival_logical_ms=start + uplink, obs_latency_ms=snapshot.obs_latency_ms, uplink_latency_ms=uplink, uplink_bandwidth_mbps=bw / 1000000.0, **self.clock.metadata()))
+        deadline = start + self.timeout_ms
+        if reason == 'match_initial' and math.isfinite(uplink):
+            deadline = max(deadline, start + uplink + self.timeout_ms)
+        self.jobs.append(NS(snapshot=snapshot, start=start, arrival=start + uplink, deadline=deadline, bits=bits, mb=mb, bw=bw, uplink=uplink, result=None, started=False))
+        self.record_event(dict(record_type='request', request_id=snapshot.request_id, request_reason=reason, submitted_after_exec_step=snapshot.submitted_step, observation_logical_ms=snapshot.observation_logical_ms, observation_pose=snapshot.observation_pose, uplink_start_logical_ms=start, edge_arrival_logical_ms=start + uplink, obs_latency_ms=snapshot.obs_latency_ms, uplink_latency_ms=uplink, uplink_bandwidth_mbps=bw / 1000000.0, **self.clock.metadata()))
         return True
 
     def has_inflight(self):
@@ -169,7 +191,7 @@ FixedStepEdgePlanner = AsyncEdgePlanner
 
 
 class NavigationEdgePlanner(AsyncEdgePlanner):
-    """One edge server for Continuous-only and Random, with two clock modes."""
+    """One edge server for the asynchronous paradigms, with two clock modes."""
 
     def __init__(self, model_wrapper, bandwidth_trace, enable_comm_delay, clock):
         super().__init__(model_wrapper, bandwidth_trace, enable_comm_delay, clock)
@@ -178,14 +200,15 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
         self._closed = False
         self._error = None
         self._latest_applied_id = -1
+        self.retry_request = None
         self._worker = None
         if not clock.enabled:
             self._worker = Thread(target=self._run_wall_worker, daemon=True)
             self._worker.start()
 
-    def submit(self, snapshot, reason='periodic'):
+    def submit(self, snapshot, reason='periodic', *, bandwidth=None, submitted_ms=None):
         with self._changed:
-            result = super().submit(snapshot, reason)
+            result = super().submit(snapshot, reason, bandwidth=bandwidth, submitted_ms=submitted_ms)
             self._changed.notify_all()
             return result
 
@@ -221,6 +244,8 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
             uplink_bandwidth_mbps=job.bw / 1000000.0,
             uplink_latency_ms=job.uplink,
             refined_waypoints=refined_waypoints,
+            coarse_local=copy.deepcopy(profile.get('coarse_local', [None])[0]),
+            coarse_goal_world=copy.deepcopy(profile.get('coarse_goal_world', [None])[0]),
             edge_arrival_logical_ms=job.arrival,
             ready_logical_ms=ready,
         )
@@ -315,7 +340,16 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
         with self._changed:
             return any(job.snapshot.request_id > self._latest_applied_id for job in self.jobs)
 
-    def retry_expired(self, *, replacement_submitted=False):
+    def retire_requests(self, reason):
+        self._pump()
+        with self._changed:
+            for job in self.jobs:
+                self.record_event(dict(record_type='retired_request', reason=reason,
+                                       request_id=job.snapshot.request_id, **self.clock.metadata()))
+            self.jobs.clear()
+            self._changed.notify_all()
+
+    def retry_expired(self, *, replacement_submitted=False, retry=True):
         with self._changed:
             now = self.clock.now_ms
             expired = [
@@ -329,7 +363,13 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
                 record_type='request_timeout', request_id=job.snapshot.request_id,
                 submitted_after_exec_step=self.control_step(), **self.clock.metadata(),
             ))
-            if replacement_submitted or job.snapshot.request_id <= self._latest_applied_id:
+            if not retry or replacement_submitted or job.snapshot.request_id <= self._latest_applied_id:
+                continue
+            if self.retry_request is not None:
+                self.retry_request()
+                # A single fresh observation replaces expired requests. The hook
+                # may instead hand control to NCN and invalidate the entire queue.
+                retry = False
                 continue
             obs = self.capture_observation(self.state, self.clock)
             if self.state.dones[0]:
@@ -337,30 +377,32 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
             self.submit(self.state.build_snapshot(self.next_id, self.control_step(), obs, 0.0), 'timeout_retry')
         return bool(expired)
 
-    def wait_result(self):
+    def wait_result(self, *, retry=True):
         while True:
             result = self.poll_result()
             if result is not None:
                 return result
-            if self.retry_expired():
+            if self.retry_expired(retry=retry):
                 if self.state.dones[0]:
                     return None
                 continue
             with self._changed:
-                if not self.jobs:
-                    raise RuntimeError('No request to wait for')
+                applicable = [job for job in self.jobs
+                              if job.snapshot.request_id > self._latest_applied_id]
+                if not applicable:
+                    return None
                 now = self.clock.now_ms
                 if not self.clock.enabled:
                     result = self._take_ready()
                     if result is not None:
                         return result
-                    if not self.jobs:
-                        raise RuntimeError('No request to wait for')
-                    deadline = min(job.deadline for job in self.jobs)
+                    deadline = min(job.deadline for job in applicable)
                     if deadline > now:
                         self._changed.wait((deadline - now) / 1000.0)
                     continue
-                events = [job.deadline for job in self.jobs]
+                events = [job.deadline for job in applicable]
+                # Earlier requests can still use the edge, even if they can
+                # no longer update the UAV.
                 for job in self.jobs:
                     if job.result is not None:
                         events.append(job.result.ready_logical_ms)
@@ -378,8 +420,43 @@ class NavigationEdgePlanner(AsyncEdgePlanner):
             self._worker.join()
 
 
-def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints=5, mode='continuous', *, rule_scheduler=None):
+class PoseTimeline:
+    """Position samples indexed by episode time. Outside motion, hold position."""
+
+    def __init__(self, position):
+        self.ends = [0.0]
+        self.segments = [(0.0, [(0.0, list(position))])]
+
+    def append(self, start, end, start_pose, end_pose, samples=()):
+        points = [(start, list(start_pose))]
+        for timestamp, position in samples:
+            if points[-1][0] < timestamp < end:
+                points.append((timestamp, list(position)))
+        if end > start:
+            points.append((end, list(end_pose)))
+        self.ends.append(end)
+        self.segments.append((start, points))
+
+    def at(self, timestamp):
+        segment = bisect_left(self.ends, timestamp)
+        if segment == len(self.ends):
+            return self.segments[-1][1][-1][1], False
+        start, points = self.segments[segment]
+        if timestamp < start:
+            return self.segments[segment - 1][1][-1][1], False
+        i = bisect_left([point[0] for point in points], timestamp)
+        if i == 0 or points[i][0] == timestamp:
+            return points[i][1], False
+        t0, p0 = points[i - 1]
+        t1, p1 = points[i]
+        alpha = (timestamp - t0) / (t1 - t0)
+        return [a + alpha * (b - a) for a, b in zip(p0, p1)], True
+
+
+def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints=5, mode='continuous', *, rule_scheduler=None, match_scheduler=None, ncn_client=None):
     from src.vlnce_src.continue_eval import ContinuousEpisodeState
+    if mode == 'match':
+        from src.vlnce_src.match_runtime import MatchEpisode, NCN_BANDWIDTH_BPS
     model_wrapper.eval()
     summaries = []
     if mode == 'random':
@@ -395,10 +472,10 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                 try:
                     b = batches[0]
                     state = ContinuousEpisodeState(b, eval_env, assist, ignore_tiny_diff=True)
-                    clock = FastEvalClock(bool(args.fast_eval), args.fast_eval_speedup)
+                    clock = FastEvalClock(args.fast_eval, args.fast_eval_speedup)
                     clock.reset(eval_env.initial_obs_latency_ms)
                     bandwidth_trace.reset_for_episode(b['seq_name'])
-                    asynchronous = mode in ('continuous', 'random', 'rule')
+                    asynchronous = mode in ('continuous', 'random', 'rule', 'match')
                     planner_type = NavigationEdgePlanner if asynchronous else AsyncEdgePlanner
                     planner = planner_type(model_wrapper, bandwidth_trace, enable_comm_delay, clock)
                     capture_request = capture_observation if asynchronous else capture
@@ -407,6 +484,8 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                     traj = []
                     index = 0
                     active = None
+                    pose_history = PoseTimeline(state.current_sim_pose()) if asynchronous else None
+                    state._last_capture_logical_ms = eval_env.initial_obs_latency_ms
 
                     log_lock = Lock()
 
@@ -418,46 +497,125 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                     planner.bind_state(state, write)
                     planner.control_step = lambda: step
 
-                    def request(reason, reuse=None):
-                        obs = reuse if reuse is not None else capture_request(state, clock)
-                        if not state.dones[0]:
-                            snap = state.build_snapshot(0, step, obs, 0.0)
-                            if mode == 'stopgo' and reason == 'initial':
-                                snap.assist_notice = None
-                            planner.submit(snap, reason)
+                    match = (MatchEpisode(match_scheduler, ncn_client, state, clock, planner, write)
+                             if mode == 'match' else None)
 
-                    def apply(r):
+                    def request(reason, reuse=None):
+                        nonlocal traj, index, active
+                        obs = reuse if reuse is not None else capture_request(state, clock)
+                        if state.dones[0]:
+                            return False
+                        snap = state.build_snapshot(0, step, obs, 0.0)
+                        if mode == 'stopgo' and reason == 'initial':
+                            snap.assist_notice = None
+                        if match is not None:
+                            submitted_ms = clock.now_ms
+                            bw = bandwidth_trace.bandwidth_at_ms(submitted_ms)
+                            if ncn_client and enable_comm_delay and match.initialized and bw < NCN_BANDWIDTH_BPS:
+                                if reason != 'ncn_recovery':
+                                    match.enter_ncn()
+                                    traj, index, active = [], 0, None
+                                    state._boundary_obs_ms = None
+                                return False
+                            if not match.initialized:
+                                reason = 'match_initial'
+                            planner.submit(snap, reason, bandwidth=bw, submitted_ms=submitted_ms)
+                        else:
+                            planner.submit(snap, reason)
+                        return True
+
+                    if match is not None:
+                        planner.retry_request = lambda: request('timeout_retry')
+
+                    def apply(r, *, allow_tcm=True):
                         nonlocal traj, index, active
                         if r is None:
-                            return
+                            return False
+                        if not r.refined_waypoints:
+                            if match is not None and match.ncn_active:
+                                write(dict(record_type='ncn_recovery_empty', request_id=r.request_id,
+                                           **clock.metadata()))
+                                return False
+                            raise RuntimeError(f'Edge returned an empty trajectory for request {r.request_id}')
+                        fields = {}
+                        if pose_history is not None:
+                            return_pose, interpolated = pose_history.at(r.ready_logical_ms)
+                            fields.update(
+                                action_age_ms=max(0.0, r.ready_logical_ms - r.observation_logical_ms),
+                                state_drift_m=math.dist(return_pose, r.observation_pose),
+                                return_pose=return_pose, return_pose_interpolated=interpolated,
+                                observation_pose=r.observation_pose, observation_logical_ms=r.observation_logical_ms,
+                                application_pose=state.current_sim_pose(), edge_service_ms=r.edge_service_ms,
+                            )
+                            if match is not None and allow_tcm and match.initialized:
+                                r, tcm_fields = match.correct(r, return_pose)
+                                fields.update(tcm_fields)
+                                if tcm_fields.get('trajcorr_refresh_obs_ms') is not None:
+                                    state._boundary_obs_ms = None
+                            fields['result_applied_logical_ms'] = clock.now_ms
                         traj = copy.deepcopy(r.refined_waypoints)
                         index = 0
                         active = r
-                        record = dict(record_type='decision', request_id=r.request_id, submitted_after_exec_step=r.submitted_step, result_ready_logical_ms=r.ready_logical_ms, result_applied_exec_step=step, refined_waypoints=traj, hover_wait_ms=0.0, obs_latency_ms=r.obs_latency_ms, groundingdino_latency_ms=0.0, **clock.metadata())
-                        if mode != 'stopgo':
-                            record.update(action_age_ms=record['logical_elapsed_ms'] - r.submitted_logical_ms, state_drift_m=float(np.linalg.norm(np.array(r.observation_pose) - state.current_sim_pose())))
-                        if asynchronous:
-                            record.update(result_applied_logical_ms=record['logical_elapsed_ms'], edge_service_ms=r.edge_service_ms)
-                        write(record)
+                        write(dict(record_type='decision', request_id=r.request_id,
+                                   submitted_after_exec_step=r.submitted_step,
+                                   result_ready_logical_ms=r.ready_logical_ms, result_applied_exec_step=step,
+                                   refined_waypoints=traj, hover_wait_ms=0.0, obs_latency_ms=r.obs_latency_ms,
+                                   groundingdino_latency_ms=0.0, **fields, **clock.metadata()))
+                        return True
 
-                    def wait():
+                    def wait(*, recovery=False):
                         start = clock.now_ms
-                        apply(planner.wait_result())
+                        result = planner.wait_result(retry=not recovery) if asynchronous else planner.wait_result()
                         write(dict(record_type='decision', hover_wait_ms=clock.now_ms - start, **clock.metadata()))
+                        return apply(result, allow_tcm=not recovery)
+
                     request('initial', eval_env.initial_obs_latency_ms)
-                    wait()
+                    if not state.dones[0]:
+                        wait()
                     initial_result = active
+                    if match is not None:
+                        match.initialized = initial_result is not None
                     budget = int(args.max_control_steps)
                     if mode == 'stopgo':
                         budget = min(budget, int(args.maxWaypoints) * 5)
                     while not state.dones[0] and step < budget:
-                        if mode != 'stopgo':
+                        if mode != 'stopgo' and (match is None or not match.ncn_active):
                             apply(planner.poll_result())
-                        if mode != 'rule':
+                        if mode != 'rule' and (match is None or not (match.ncn_active or match.tcm.lock_active)):
                             planner.retry_expired()
                         if state.dones[0]:
                             break
-                        if mode == 'rule':
+                        if match is not None and match.decisions >= int(args.scheduler_max_steps):
+                            match.terminal_reason = 'scheduler_budget'
+                            break
+
+                        ncn_fields = {}
+                        source = 'waypoint'
+                        if match is not None:
+                            if match.ncn_active:
+                                source = 'ncn'
+                                target, ncn_fields = match.ncn_action()
+                                if target is None:
+                                    break
+                            elif match.tcm.lock_active:
+                                source = 'tcm'
+                            else:
+                                remaining = len(traj) - index
+                                send, move = match.decide(remaining, active)
+                                if send:
+                                    request('ahs', getattr(state, '_boundary_obs_ms', None))
+                                state._boundary_obs_ms = None
+                                if match.ncn_active:
+                                    continue
+                                if state.dones[0]:
+                                    break
+                                if not move:
+                                    if planner.has_applicable_inflight():
+                                        wait()
+                                    else:
+                                        planner.advance(1000)
+                                    continue
+                        elif mode == 'rule':
                             remaining = len(traj) - index
                             space_shift = float(np.linalg.norm(
                                 np.asarray(active.observation_pose) - state.current_sim_pose(),
@@ -472,8 +630,9 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                             if state.dones[0]:
                                 break
                             if not move and not planner.has_applicable_inflight():
+                                planner.advance(1000)
                                 reason = 'hover_refresh'
-                                request(reason, reuse)
+                                request(reason)
                             state._boundary_obs_ms = None
                             if state.dones[0]:
                                 break
@@ -500,25 +659,59 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                             move = decision.move
                             write(dict(record_type='scheduler', scheduler_action=action, control_step=step, buffer_remaining=max(0, len(traj) - index), duration_ms=None if move else decision.idle_ms, **clock.metadata()))
                             if not move:
-                                planner.advance(decision.idle_ms)
+                                if planner.has_applicable_inflight():
+                                    wait()
+                                else:
+                                    planner.advance(1000)
                                 continue
                         elif index >= len(traj):
                             wait()
                             continue
-                        target = traj[index]
+                        if source != 'ncn':
+                            target = traj[index]
+                        start_pose = state.current_sim_pose()
+                        action_start = clock.now_ms
                         start = time.perf_counter()
-                        eval_env.makeActionsChunk([[target]], target_idx=1)
+                        if source == 'ncn':
+                            eval_env.makeAeroDPOActions([target])
+                        else:
+                            eval_env.makeActionsChunk([[target]], target_idx=1)
+                            index += 1
                         timing = action_timing(eval_env, (time.perf_counter() - start) * 1000, clock.enabled)
                         clock.advance_action(timing['action_sim_time_ms'], timing['action_wall_time_ms'])
-                        index += 1
                         step += 1
                         state.sync_runtime_status_from_sim()
-                        obs = check_evaluation(state, model_wrapper, clock, step, write, account_ne=asynchronous) if not state.dones[0] else None
+                        if pose_history is not None:
+                            end_pose = state.current_sim_pose()
+                            samples = (eval_env.last_action_timings or [{}])[0].get('pose_samples', ())
+                            timed = ((action_start + t if clock.enabled else clock.logical_at_perf(t), p)
+                                     for t, p in samples)
+                            pose_history.append(action_start, clock.now_ms, start_pose, end_pose, timed)
+                        obs = None
+                        if source == 'ncn':
+                            if not state.dones[0]:
+                                ncn_fields['ncn_evaluation_obs_ms'] = capture(state, clock)
+                            ne_start = time.perf_counter()
+                            match.evaluate_ncn_step(ncn_fields['ncn_stop'])
+                            clock.advance_blocking((time.perf_counter() - ne_start) * 1000.0)
+                        elif not state.dones[0]:
+                            obs = check_evaluation(state, model_wrapper, clock, step, write, account_ne=asynchronous)
                         state._boundary_obs_ms = obs
-                        flight_fields = {'action_eval_time_ms': timing['airsim_action_latency_ms']} if asynchronous else {}
-                        write(dict(record_type='execution', exec_step=step, executed_waypoints=1, action_sim_time_ms=timing['action_sim_time_ms'], action_wall_time_ms=timing['action_wall_time_ms'], execution_post_obs_latency_ms=0.0, execution_post_dino_latency_ms=0.0, **flight_fields, **clock.metadata()))
+                        flight_fields = {'action_eval_time_ms': timing['airsim_action_latency_ms']}
+                        write(dict(record_type='execution', exec_step=step, executed_waypoints=1,
+                                   control_source=source, action_sim_time_ms=timing['action_sim_time_ms'],
+                                   action_wall_time_ms=timing['action_wall_time_ms'],
+                                   trajectory_length_m=eval_env.control_path_lengths_m[0],
+                                   execution_post_obs_latency_ms=0.0, execution_post_dino_latency_ms=0.0,
+                                   **ncn_fields, **flight_fields, **clock.metadata()))
                         if state.dones[0] or step >= budget:
                             break
+                        if source == 'tcm':
+                            traj[index:] = match.after_tcm_step(traj[index:])
+                        elif source == 'ncn':
+                            bw = bandwidth_trace.bandwidth_at_ms(clock.now_ms)
+                            if bw >= NCN_BANDWIDTH_BPS and request('ncn_recovery') and wait(recovery=True):
+                                match.recover()
                         if mode == 'continuous' and request_due(step, chunk_waypoints):
                             request('periodic', obs)
                             state._boundary_obs_ms = None
@@ -529,16 +722,39 @@ def evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, s
                             if not state.dones[0]:
                                 wait()
                     if getattr(state, '_last_capture_step', 0) != step:
+                        done = state.dones[0]
                         capture_request(state, clock)
+                        state.dones[0] = state.dones[0] or done
                     state.dones[0] = True
                     state.maybe_finalize(force=True)
-                    end = dict(record_type='episode_end', timing_contract='episode_logical_v2', control_steps=step, episode_latency_ms=clock.now_ms, success=bool(state.success), oracle_success=bool(state.oracle_success), collision=bool(state.collisions[0]), final_ne_m=state._calculate_distance_from_position(state.current_sim_pose()), initial_obs_latency_ms=eval_env.initial_obs_latency_ms, initial_uplink_start_logical_ms=initial_result.submitted_logical_ms, initial_uplink_latency_ms=initial_result.uplink_latency_ms, initial_uplink_payload_bits=initial_result.uplink_payload_bits, initial_uplink_payload_mb=initial_result.uplink_payload_mb, initial_uplink_bandwidth_mbps=initial_result.uplink_bandwidth_mbps, **state.cr_state.metadata(), **clock.metadata())
+                    initial = (dict(
+                        initial_uplink_start_logical_ms=initial_result.submitted_logical_ms,
+                        initial_uplink_latency_ms=initial_result.uplink_latency_ms,
+                        initial_uplink_payload_bits=initial_result.uplink_payload_bits,
+                        initial_uplink_payload_mb=initial_result.uplink_payload_mb,
+                        initial_uplink_bandwidth_mbps=initial_result.uplink_bandwidth_mbps,
+                    ) if initial_result is not None else {})
+                    end = dict(record_type='episode_end', timing_contract='episode_logical_v2',
+                               control_steps=step, episode_latency_ms=clock.now_ms,
+                               success=bool(state.success), oracle_success=bool(state.oracle_success),
+                               collision=bool(state.collisions[0]),
+                               final_ne_m=state._calculate_distance_from_position(state.current_sim_pose()),
+                               initial_obs_latency_ms=eval_env.initial_obs_latency_ms,
+                               trajectory_length_m=eval_env.control_path_lengths_m[0],
+                               **initial, **state.cr_state.metadata(), **clock.metadata())
+                    if match is not None:
+                        end.update(match.metrics())
                     write(end)
                     summaries.append(end)
                     break
-                except Exception:
+                except Exception as error:
+                    from utils.logger import logger
+                    logger.exception(f"Evaluation attempt {retry_i + 1} failed for {b['seq_name']}: {error}")
                     if retry_i == 2:
                         raise
+                    if planner is not None:
+                        planner.close()
+                        planner = None
                     eval_env._changeEnv(need_change=True)
                 finally:
                     if planner is not None:

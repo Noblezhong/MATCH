@@ -56,3 +56,46 @@ class AeroDPOEnvAdapterTest(unittest.TestCase):
         self.assertTrue(env.sim_states[0].is_collisioned)
         self.assertEqual(env.sim_states[0].step, 1)
         self.assertEqual(env.last_action_timings[0]["sim_time_ms"], 50.0)
+
+
+class MeasuredOracleSuccessTest(unittest.TestCase):
+    def setUp(self):
+        self.env = AirVLNENV.__new__(AirVLNENV)
+        self.env.machines_info = [{"open_scenes": ["Carla_Town01"]}]
+        self.env._get_current_state = lambda: [[None]]
+        self.env.update_measurements = lambda: None
+        self.env.batch = [{"object_position": [0, 0, 0]}]
+        self.sim = SimpleNamespace(step=0, trajectory=[], SUCCESS_DISTANCE=20.0,
+                                   oracle_success=False, is_end=False)
+        self.env.sim_states = [self.sim]
+
+    def execute(self, command, measured, timestamp=1, *, ncn=False):
+        states = [{"sensors": {"state": {"position": point, "timestamp": timestamp}}}
+                  for point in measured]
+        def run(**kwargs):
+            return [[{"states": states, "collision": False}]]
+        self.env.simulator_tool = SimpleNamespace(
+            move_path_by_velocity_waypoints=run, move_path_by_aerodpo_actions=run)
+        if ncn:
+            self.env.makeAeroDPOActions([{"fwd": 0, "down": 1, "yaw": 0}])
+        else:
+            self.env.makeActionsChunk([command], target_idx=1)
+
+    def test_predictions_and_missing_measurements_do_not_count(self):
+        self.execute([[19, 0, 0]], [[19, 0, 8]])
+        self.execute([[19, 0, 0]], [])
+        self.execute([[19, 0, 0]], [[19, 0, 0]], timestamp=0)
+        self.assertFalse(self.sim.oracle_success)
+
+    def test_exact_boundary_latches_across_actions_without_terminating(self):
+        self.execute([[21, 0, 0]], [[12, 0, 16]])
+        self.assertTrue(self.sim.oracle_success)
+        self.execute([], [[21, 0, 0]], ncn=True)
+        self.assertTrue(self.sim.oracle_success)
+        self.assertFalse(self.sim.is_end)
+        self.assertEqual(self.sim.step, 2)
+
+    def test_ncn_uses_same_inclusive_boundary(self):
+        self.execute([], [[20, 0, 0]] * 5, ncn=True)
+        self.assertTrue(self.sim.oracle_success)
+        self.assertEqual(self.sim.step, 1)

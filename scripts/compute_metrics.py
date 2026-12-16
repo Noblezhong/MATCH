@@ -88,7 +88,7 @@ def detect_method(path: Path, invalid: list[int]) -> str:
         if record is None:
             invalid.append(line_number)
             continue
-        if record.get("evaluation_method") in ("stopgo", "continuous", "random", "rule"):
+        if record.get("evaluation_method") in ("stopgo", "continuous", "random", "rule", "match"):
             return record["evaluation_method"]
         sample += 1
         if sample > 500:
@@ -334,7 +334,7 @@ def extract_action_line(path: Path, invalid: list[int], method: str, wait_mode: 
             state_m = _number(record, "state_drift_m")
             if time_ms is not None and state_m is not None:
                 shifts[ep].append((time_ms / 1000.0, state_m))
-            action_ms[ep] += _number(record, "action_sim_time_ms", 0.0)
+            action_ms[ep] += _number(record, "action_eval_time_ms", _number(record, "action_sim_time_ms", 0.0))
 
     events: dict[str, dict] = {}
     for ep in terminals:
@@ -483,6 +483,7 @@ def build_result(
                     if _number(terminal, "logical_elapsed_ms") is not None else None
                 ),
                 "executed_waypoints": int(terminal.get("control_steps") or 0),
+                "trajectory_length_m": _number(terminal, "trajectory_length_m"),
                 "time_shift_s": _fmean([t for t, _ in shifts]),
                 "state_shift_m": _fmean([s for _, s in shifts]),
                 "applied_guidance": len(shifts),
@@ -500,6 +501,8 @@ def build_result(
         "CR": sum(e["collision"] for e in episodes) / n,
         "NE_m": statistics.fmean(e["navigation_error"] for e in episodes if e["navigation_error"] is not None),
         "avg_control_steps": statistics.fmean(e["executed_waypoints"] for e in episodes),
+        "TL_m": _fmean([e["trajectory_length_m"] for e in episodes if e["trajectory_length_m"] is not None]),
+        "TL_count": sum(e["trajectory_length_m"] is not None for e in episodes),
         "mean_logical_E2E_s": statistics.fmean(e["e2e_latency_s"] for e in episodes if e["e2e_latency_s"] is not None),
         "NE_count": sum(e["navigation_error"] is not None for e in episodes),
         "E2E_count": sum(e["e2e_latency_s"] is not None for e in episodes),
@@ -549,6 +552,7 @@ EXTRACTORS = {
     "ppo": extract_ppo,
     "continuous": extract_action_line,
     "random": extract_action_line,
+    "match": extract_action_line,
     "stopgo": extract_action_line,
     "rule": extract_rule,
 }
@@ -608,7 +612,7 @@ def main() -> None:
     duplicate_terminals = 0
     input_collision_policies = set()
     for input_path in inputs:
-        if method in ("continuous", "random"):
+        if method in ("continuous", "random", "match"):
             file_terminals, file_events, file_records = extract_action_line(input_path, invalid, "continuous", wait_mode)
         elif method == "stopgo":
             file_terminals, file_events, file_records = extract_action_line(input_path, invalid, "stopgo", wait_mode)

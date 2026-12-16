@@ -2,6 +2,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from src.vlnce_src.fast_eval_time import (
     FastEvalClock,
@@ -24,6 +25,16 @@ class FastEvalClockTest(unittest.TestCase):
         time.sleep(0.002)
         self.assertGreater(clock.now_ms, 0)
 
+    def test_ordinary_clock_excludes_jetson_transport_and_resets_per_episode(self):
+        with patch("src.vlnce_src.fast_eval_time.time.perf_counter", side_effect=[0.0, 1.0, 3.0, 3.0, 4.0, 4.0]):
+            clock = FastEvalClock(enabled=False)
+            clock.reset()
+            clock.exclude_wall_time(250)
+            self.assertEqual(clock.now_ms, 1750)
+            self.assertEqual(clock.wall_elapsed_ms, 2000)
+            clock.reset()
+            self.assertEqual(clock.now_ms, 0)
+
     def test_result_ready_time_includes_real_model_latencies(self):
         timing = FastResultTiming(1000, 5000, 200, 100)
         self.assertEqual(timing.edge_arrival_logical_ms, 6000)
@@ -38,7 +49,10 @@ class FastEvalClockTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = SimpleNamespace(fast_eval=True, fast_eval_speedup=5.0, eval_save_path=f"{tmp}/eval")
             configure_fast_eval_output(args, "continuous")
-            self.assertTrue(args.eval_save_path.endswith("_fast_x5"))
+            self.assertEqual(args.eval_save_path, f"{tmp}/eval_fastx5")
+            args.eval_save_path = f"{tmp}/legacy_fast_x5"
+            configure_fast_eval_output(args, "continuous")
+            self.assertEqual(args.eval_save_path, f"{tmp}/legacy_fast_x5")
 
 
 if __name__ == "__main__":

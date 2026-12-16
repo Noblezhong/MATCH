@@ -3,11 +3,8 @@ import time
 import cv2
 import numpy as np
 import torch
-from peft import PeftModel
 from PIL import Image
-from qwen_vl_utils import process_vision_info
 from scipy.spatial.transform import Rotation
-from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from src.vlnce_src.aerodpo_eval_contract import parse_aerodpo_action_text
 from src.model_wrapper.base_model import BaseModelWrapper
@@ -19,6 +16,9 @@ class AeroDPOEvalModelWrapper(BaseModelWrapper):
     resolution = 384
 
     def __init__(self, model_args):
+        from peft import PeftModel
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
         super().__init__()
         if not model_args.base_model_path:
             raise ValueError("--base_model_path is required for AeroDPO evaluation")
@@ -96,6 +96,8 @@ class AeroDPOEvalModelWrapper(BaseModelWrapper):
             return str(instruction).strip()
 
     def prepare_inputs(self, episodes, target_positions, instructions):
+        from qwen_vl_utils import process_vision_info
+
         messages_batch = []
         prompts = []
         for index, episode in enumerate(episodes):

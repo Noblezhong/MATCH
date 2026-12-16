@@ -586,9 +586,11 @@ class AirVLNSimulatorClientTool:
             action_wall_start = time.perf_counter()
             action_sim_start = None
             state_info = None
+            pose_samples = []
             if self.fast_eval:
                 state_info = copy.deepcopy(state_sensor.retrieve())
                 action_sim_start = int(state_info['timestamp'])
+                pose_samples.append((0.0, list(state_info['position'][:3])))
 
             for target in targets[:target_limit]:
                 target_start_time = time.perf_counter()
@@ -598,6 +600,10 @@ class AirVLNSimulatorClientTool:
                 close_best_distance = None
                 while True:
                     state_info = copy.deepcopy(state_sensor.retrieve())
+                    sample_perf = time.perf_counter()
+                    sample_time = ((int(state_info['timestamp']) - action_sim_start) / 1e6
+                                   if self.fast_eval else sample_perf)
+                    pose_samples.append((sample_time, list(state_info['position'][:3])))
                     imu_info = copy.deepcopy(imu_sensor.retrieve())
                     position = np.asarray(state_info['position'], dtype=np.float64)
                     delta = target - position
@@ -691,6 +697,7 @@ class AirVLNSimulatorClientTool:
                 'collision': collision,
                 'wall_time_ms': action_wall_ms,
                 'sim_time_ms': action_sim_ms,
+                'pose_samples': pose_samples,
             }
 
         threads = []

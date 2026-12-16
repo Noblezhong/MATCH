@@ -474,9 +474,30 @@ class AirVLNENV:
         obs_start = time.perf_counter()
         outputs = self.get_obs()
         self.initial_obs_latency_ms = (time.perf_counter() - obs_start) * 1000.0
+        self.control_path_lengths_m = [0.0] * len(self.sim_states)
+        self.control_path_positions = [tuple(sim.pose[:3]) for sim in self.sim_states]
         return outputs
 
         
+
+    def _record_control_endpoints(self, index, states):
+        """Latch OSR on measured action endpoints only, independently of termination."""
+        sim = self.sim_states[index]
+        if not states:
+            return
+        sim.trajectory.extend(states)
+        target = self.batch[index]["object_position"]
+        for sample in states:
+            state = sample["sensors"]["state"]
+            # The simulator uses timestamp zero for its synthetic no-move fallback.
+            if state.get("timestamp") == 0:
+                continue
+            position = tuple(state["position"][:3])
+            if hasattr(self, "control_path_positions"):
+                self.control_path_lengths_m[index] += math.dist(self.control_path_positions[index], position)
+                self.control_path_positions[index] = position
+            if not sim.oracle_success and math.dist(position, target[:3]) <= sim.SUCCESS_DISTANCE:
+                sim.oracle_success = True
 
     def makeActionsChunk(self, waypoints_list, target_idx):
         waypoints_args = []
@@ -506,19 +527,16 @@ class AirVLNENV:
                 self.last_action_timings.append({
                     'wall_time_ms': float(results[index_1][index_2].get('wall_time_ms', 0.0)),
                     'sim_time_ms': float(results[index_1][index_2].get('sim_time_ms', 0.0)),
+                    'pose_samples': results[index_1][index_2].get('pose_samples', ()),
                 })
 
         for index, waypoints in enumerate(waypoints_list):
-            for waypoint in waypoints:
-                if np.linalg.norm(np.array(waypoint[0:3]) - np.array(self.batch[index]['object_position'])) < self.sim_states[index].SUCCESS_DISTANCE:
-                    self.sim_states[index].oracle_success = True
-                elif self.sim_states[index].step >= int(args.max_control_steps):
-                    self.sim_states[index].is_end = True
+            if self.sim_states[index].step >= int(args.max_control_steps):
+                self.sim_states[index].is_end = True
             if self.sim_states[index].is_end == True:
                 waypoints = [self.sim_states[index].pose[0:3]] * len(waypoints)
             self.sim_states[index].step += 1
-            if len(batch_results[index]) > 0:
-                self.sim_states[index].trajectory.extend(batch_results[index])
+            self._record_control_endpoints(index, batch_results[index])
             self.sim_states[index].pre_waypoints = waypoints
             self.sim_states[index].is_collisioned = batch_iscollision[index]
 
@@ -572,14 +590,7 @@ class AirVLNENV:
                 })
 
         for index, action in enumerate(actions_list):
-            states = batch_results[index]
-            if states:
-                final_position = states[-1]["sensors"]["state"]["position"]
-                if np.linalg.norm(
-                    np.asarray(final_position) - np.asarray(self.batch[index]["object_position"])
-                ) < self.sim_states[index].SUCCESS_DISTANCE:
-                    self.sim_states[index].oracle_success = True
-                self.sim_states[index].trajectory.extend(states)
+            self._record_control_endpoints(index, batch_results[index])
             self.sim_states[index].step += 1
             self.sim_states[index].pre_waypoints = [copy.deepcopy(action)]
             self.sim_states[index].is_collisioned = batch_collisions[index]

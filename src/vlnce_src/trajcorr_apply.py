@@ -1,19 +1,8 @@
-"""Shared TCM (Trajectory Correction Module) runtime for the MATCH paradigms.
+"""Regenerate stale edge guidance and manage the target lock.
 
-NEW FILE — imported only by ``match_eval.py`` (PPO+TCM) and
-``continue_tcm.py`` (Continuous+TCM).  No existing file is modified.
-
-Implements the correction branch of paper Algorithm 1:
-
-    guidance arrival -> measure Delta_m -> if Delta_m >= delta_cor:
-        refresh observation -> derive coarse goal from llm_output ->
-        regenerate state-aligned waypoints (build_trajcorr_target + traj DNN)
-        -> begin target lock -> filter waypoints -> execute locked buffer
-    unlock on goal_reached / goal_passed / buffer_exhausted -> fresh request
-
-Fidelity contract: when ``enabled=False`` every entry point is a no-op that
-returns the original result, so TC-OFF runs behave exactly like the audited
-paradigms (PPO 47.9 / Continuous 25.7).
+The caller selects eligible edge results and owns the scheduling policy.
+MATCH supplies a return-time pose for the trigger and uses the current pose
+and a fresh front observation to regenerate waypoints.
 """
 
 import copy
@@ -154,7 +143,8 @@ class TcmRuntime:
         state.process_env_output(outputs)
         return obs_ms
 
-    def apply_result(self, state, eval_env, model_wrapper, clock, result, record_request_ne: bool = False):
+    def apply_result(self, state, eval_env, model_wrapper, clock, result,
+                     record_request_ne: bool = False, *, return_pose=None, on_takeover=None):
         """TCM-aware application of a returned edge result.
 
         Returns ``(effective_result, tcm_extra)``.  ``effective_result`` is
@@ -174,7 +164,7 @@ class TcmRuntime:
         decision = select_trajectory_mode(
             True,
             result.observation_pose,
-            current_pose,
+            current_pose if return_pose is None else return_pose,
             self.delta_cor_m,
         )
         tcm_extra["trajectory_mode"] = decision.mode
@@ -188,6 +178,8 @@ class TcmRuntime:
             tcm_extra["trajcorr_fallback_reason"] = fallback_reason
             return result, tcm_extra
 
+        if on_takeover is not None:
+            on_takeover()
         effective = self._run_correction(
             state,
             eval_env,
@@ -198,6 +190,7 @@ class TcmRuntime:
             result,
             tcm_extra,
             record_request_ne=record_request_ne,
+            preserve_return_time=return_pose is not None,
         )
         if effective is None:
             return result, tcm_extra
@@ -268,6 +261,7 @@ class TcmRuntime:
         base_result,
         tcm_extra: Dict[str, Any],
         record_request_ne: bool = False,
+        preserve_return_time: bool = False,
     ):
         """Refresh observation -> regenerate trajectory -> begin target lock.
 
@@ -278,7 +272,13 @@ class TcmRuntime:
         """
         coarse_goal_world, coarse_local = coarse
 
-        obs_ms = self.refresh_observation(state, eval_env, clock)
+        if preserve_return_time:
+            obs_start = time.perf_counter()
+            state.record_env_output(eval_env.get_obs())
+            obs_ms = (time.perf_counter() - obs_start) * 1000.0
+            clock.advance_blocking(obs_ms)
+        else:
+            obs_ms = self.refresh_observation(state, eval_env, clock)
         tcm_extra["trajcorr_refresh_obs_ms"] = float(obs_ms)
         if state.dones[0]:
             # collision / DINO termination surfaced in the fresh frame — do not
@@ -293,6 +293,8 @@ class TcmRuntime:
         except RuntimeError:
             # AirSim fetch failed twice inside _fetch_images — keep flying the
             # original guidance instead of killing the episode loop
+            if preserve_return_time:
+                clock.advance_blocking((time.perf_counter() - regen_start) * 1000.0)
             self.stats.correction_fallbacks["front_rgb_fetch_failed"] += 1
             tcm_extra["trajcorr_fallback_reason"] = "front_rgb_fetch_failed"
             return None
@@ -305,6 +307,8 @@ class TcmRuntime:
                 base_result.observation_pose,
             )
         except ValueError:
+            if preserve_return_time:
+                clock.advance_blocking((time.perf_counter() - regen_start) * 1000.0)
             self.stats.correction_fallbacks["regeneration_value_error"] += 1
             tcm_extra["trajcorr_fallback_reason"] = "regeneration_value_error"
             return None
@@ -331,9 +335,10 @@ class TcmRuntime:
 
         effective = copy.copy(base_result)
         effective.refined_waypoints = [list(p) for p in filtered]
-        effective.traj_latency_ms = float(base_result.traj_latency_ms) + regen_ms
-        if effective.ready_logical_ms is not None:
-            effective.ready_logical_ms = float(effective.ready_logical_ms) + regen_ms
+        if not preserve_return_time:
+            effective.traj_latency_ms = float(base_result.traj_latency_ms) + regen_ms
+            if effective.ready_logical_ms is not None:
+                effective.ready_logical_ms = float(effective.ready_logical_ms) + regen_ms
         tcm_extra.update(
             {
                 "coarse_local": copy.deepcopy(coarse_local),

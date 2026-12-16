@@ -25,18 +25,27 @@ class FastEvalClock:
         if self.speedup <= 0:
             raise ValueError("fast_eval_speedup must be positive")
         self._logical_ms = 0.0
+        self._excluded_wall_ms = 0.0
         self._wall_start = time.perf_counter()
 
     def reset(self, initial_elapsed_ms: float = 0.0) -> None:
         initial_ms = max(0.0, float(initial_elapsed_ms))
         self._logical_ms = initial_ms
+        self._excluded_wall_ms = 0.0
         self._wall_start = time.perf_counter() - initial_ms / 1000.0
 
     @property
     def now_ms(self) -> float:
         if self.enabled:
             return float(self._logical_ms)
-        return float((time.perf_counter() - self._wall_start) * 1000.0)
+        return self.logical_at_perf(time.perf_counter())
+
+    def logical_at_perf(self, timestamp: float) -> float:
+        return (timestamp - self._wall_start) * 1000.0 - self._excluded_wall_ms
+
+    def exclude_wall_time(self, elapsed_ms: float) -> None:
+        if not self.enabled:
+            self._excluded_wall_ms += max(0.0, float(elapsed_ms))
 
     @property
     def wall_elapsed_ms(self) -> float:

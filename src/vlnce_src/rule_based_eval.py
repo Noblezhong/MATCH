@@ -28,6 +28,7 @@ from src.vlnce_src.fast_eval_time import FastEvalClock, configure_fast_eval_outp
 from utils.logger import logger
 
 
+@dataclass
 class Snapshot:
     request_id: int
     submitted_step: int
@@ -45,6 +46,7 @@ class Snapshot:
     planner_started_logical_ms: Optional[float] = None
 
 
+@dataclass
 class PlannerResult:
     request_id: int
     submitted_step: int
@@ -171,7 +173,7 @@ class ContinuousEpisodeState:
         otherwise             → Failure
 
     ``oracle_success`` is a PASSIVE FLAG set by the sim whenever
-    a waypoint falls within SUCCESS_DISTANCE of the target.  It
+    an actual control endpoint is within SUCCESS_DISTANCE of the target.  It
     NEVER triggers termination on its own.
     """
 
