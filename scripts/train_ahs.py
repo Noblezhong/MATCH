@@ -1,9 +1,11 @@
 """Train Maskable PPO using the deployed MATCH episode runtime."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
+import subprocess
 import time
 from collections import defaultdict
 
@@ -146,6 +148,16 @@ def main():
     directory = Path(os.environ["AHS_DATA_DIRECTORY"])
     run = Path(args.eval_save_path)
     run.mkdir(parents=True, exist_ok=True)
+    provenance = dict(
+        match_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        ppo_commit=subprocess.check_output(["git", "-C", str(Path(__file__).resolve().parents[1]), "rev-parse", "HEAD"], text=True).strip(),
+        data_directory=str(directory),
+        data_hashes={name: hashlib.sha256((directory/name).read_bytes()).hexdigest()
+                     for name in ("navigation_manifest.json", "network_manifest.json", "validation_pairs.json")},
+        dataset_path=args.dataset_path, edge_model=model_args.model_path,
+        terminal_host=os.environ.get("MATCH_TERMINAL_HOST"), terminal_port=os.environ.get("MATCH_TERMINAL_PORT"),
+        ue_host=args.simulator_tool_host, ue_port=args.simulator_tool_port,
+    )
     args.trajcorr_mode = "off"
     args.enable_ncn = False
     seed = int(os.getenv("AHS_SEED", "20261220"))
@@ -169,6 +181,7 @@ def main():
         sampler = EpisodeSampler(env, directory, seed, validation=True)
         trace = TrainingTracePool(directory, seed, validation=True)
         policy = MaskablePPO.load(os.environ["AHS_RESUME"], device="cpu")
+        (run/"validation_config.json").write_text(json.dumps(dict(**provenance, checkpoint=os.environ["AHS_RESUME"]), indent=2))
         if getattr(policy, "ahs_state_version", None) != 2:
             raise ValueError("AHS checkpoint does not use the current state contract")
         from src.vlnce_src.continuous_runtime import evaluate
@@ -213,7 +226,7 @@ def main():
                           verbose=1, device="cpu")
     ppo.ahs_state_version = 2
     ppo.ahs_reward_weights = weights
-    (run/f"training_config_{tag}.json").write_text(json.dumps(dict(seed=seed, weights=weights,
+    (run/f"training_config_{tag}.json").write_text(json.dumps(dict(**provenance, seed=seed, weights=weights,
                                 n_steps=n_steps, total_steps=total_steps, resumed_from=checkpoint,
                                 state_version=2, action_order=["STOP_REQUEST", "STOP_NO_REQUEST",
                                                                "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST"]), indent=2))
