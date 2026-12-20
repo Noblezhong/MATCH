@@ -91,6 +91,14 @@ class MatchHandoffTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.match.decide(4, None)
 
+    def test_ahs_remaining_estimate_does_not_read_future_result(self):
+        job = self.job(1, 50_000)
+        first, mask = self.match.policy_inputs(4, None)
+        job.result.ready_logical_ms = 100
+        second, other_mask = self.match.policy_inputs(4, None)
+        self.assertEqual(first.tolist(), second.tolist())
+        self.assertEqual(mask, other_mask)
+
     def test_initial_upload_resumes_after_zero_bandwidth_without_choosing_ncn(self):
         self.trace.bandwidth_at_ms = lambda _: 0
         self.trace.outage_resume_ms = lambda _: (45000.0, 40e6)
