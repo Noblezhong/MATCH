@@ -42,10 +42,10 @@ def main():
                                 overlap=summary.get("flight_edge_overlap_ratio") or 0.0))
         if not choices:
             raise ValueError(f"No valid checkpoint for {seed}")
-        asynchronous = [row for row in choices if row["OSR"] > 0 and row["overlap"] > 0]
+        asynchronous = [row for row in choices if row["OSR"] > 0 and row["overlap"] > 0.01]
         eligible = asynchronous or choices
         selected.append(dict(seed=seed.name, selected=max(eligible,key=lambda row: row["score"]),
-                             selection_rule="validation reward among asynchronous policies" if asynchronous else "validation reward; no asynchronous policy observed",
+                             selection_rule="validation reward among policies with >1% mean overlap" if asynchronous else "validation reward; no asynchronous policy observed",
                              candidates=choices))
     if not selected:
         raise ValueError("No seed evaluations available")
