@@ -1,0 +1,245 @@
+"""Train Maskable PPO using the deployed MATCH episode runtime."""
+import copy
+import json
+import os
+from pathlib import Path
+import random
+import time
+from collections import defaultdict
+
+import gymnasium as gym
+import numpy as np
+
+
+class TrainingTracePool:
+    def __init__(self, directory, seed, validation=False):
+        from src.vlnce_src.comm_delay import BandwidthTrace
+        self.root = Path(directory)
+        data = json.loads((self.root / "network_manifest.json").read_text())
+        self.rng = random.Random(seed)
+        self.traces = {row["trace_file"]: BandwidthTrace(self.root / row["trace_file"])
+                       for row in data["traces"]
+                       if row["split"] == ("validation" if validation else "train")}
+        self.pairs = None
+        if validation:
+            self.pairs = {row["uuid"]: row for row in json.loads((self.root / "validation_pairs.json").read_text())
+                          if row["online_ready"]}
+        self.active = None
+        self.active_file = None
+        self.active_start = None
+
+    def reset_for_episode(self, uuid):
+        if self.pairs is None:
+            file = self.rng.choice(sorted(self.traces))
+            start = self.rng.randrange(self.traces[file].sample_count)
+        else:
+            pair = self.pairs[uuid]
+            file, start = pair["trace_file"], pair["start_second"]
+        self.active_file, self.active_start = file, start
+        self.active = self.traces[file]
+        self.active.reset(start)
+
+    def bandwidth_at_ms(self, ms):
+        return self.active.bandwidth_at_ms(ms)
+
+    def outage_resume_ms(self, ms):
+        return self.active.outage_resume_ms(ms)
+
+
+class EpisodeSampler:
+    def __init__(self, environment, directory, seed, validation=False):
+        self.env = environment
+        self.rng = random.Random(seed)
+        self.validation = validation
+        self.index = 0
+        self.data = {item["seq_name"]: item for item in environment.data}
+        manifest = json.loads((Path(directory) / "navigation_manifest.json").read_text())
+        groups = defaultdict(list)
+        for row in manifest["episodes"]:
+            if row["online_ready"] and row["split"] == ("validation" if validation else "train"):
+                if row["uuid"] not in self.data:
+                    raise ValueError(f"Missing runtime task {row['uuid']}")
+                groups[(row["scene"], row["length_band"])].append(row["uuid"])
+        self.groups = [sorted(v) for _, v in sorted(groups.items())]
+        self.ordered = sorted(uid for group in self.groups for uid in group)
+        if set(self.ordered) != set(self.data):
+            raise ValueError("Runtime dataset differs from manifest")
+
+    def __call__(self):
+        if self.validation:
+            if self.index >= len(self.ordered):
+                return None
+            uid = self.ordered[self.index]
+        else:
+            uid = self.rng.choice(self.rng.choice(self.groups))
+        self.index += 1
+        self.env.batch = [copy.deepcopy(self.data[uid])]
+        self.env.VectorEnvUtil.set_batch(self.env.batch)
+        return self.env.batch
+
+
+class AHSRuntimeEnv(gym.Env):
+    """The runtime yields one observation at each AHS decision boundary."""
+    observation_space = gym.spaces.Box(0., 10., shape=(5,), dtype=np.float32)
+    action_space = gym.spaces.Discrete(4)
+
+    def __init__(self, runtime, reward_weights):
+        super().__init__()
+        self.runtime = runtime
+        self.weights = reward_weights
+        self.current = None
+
+    def action_masks(self):
+        return np.asarray(self.current["mask"], dtype=bool)
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if self.current is not None and not self.current["terminal"]:
+            raise RuntimeError("Cannot reset during a navigation decision")
+        while True:
+            self.current = next(self.runtime)
+            if not self.current["terminal"]:
+                return self.current["observation"], {"uuid": self.current["uuid"]}
+
+    def step(self, action):
+        previous = self.current
+        action = int(action)
+        if not previous["mask"][action]:
+            raise ValueError(f"Invalid AHS action {action}")
+        current = self.runtime.send(action)
+        self.current = current
+        time_cost = (current["logical_ms"] - previous["logical_ms"]) / 1000.
+        request_cost = current["requests"] - previous["requests"]
+        reward = (self.weights["progress"] * (previous["ne"] - current["ne"])
+                  - self.weights["time"] * time_cost
+                  - self.weights["request"] * request_cost)
+        terminal = current["terminal"]
+        info = dict(uuid=current["uuid"], logical_s=current["logical_ms"]/1000.,
+                    time_cost_s=time_cost, request_count=request_cost)
+        if terminal:
+            end = current["metrics"]
+            reward += (self.weights["success"] if end["success"]
+                       else self.weights["oracle"] if end["oracle_success"]
+                       else -self.weights["failure"])
+            if end.get("cr_collision", end["collision"]):
+                reward -= self.weights["collision"]
+            info.update(metrics=end)
+        observation = np.zeros(5, dtype=np.float32) if terminal else current["observation"]
+        return observation, float(reward), terminal, False, info
+
+    def close(self):
+        self.runtime.close()
+
+
+def main():
+    import torch
+    from sb3_contrib import MaskablePPO
+    from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
+    from src.common.param import args, data_args, model_args
+    from src.vlnce_src.match_eval import MatchProfileTravelModelWrapper
+    from src.vlnce_src.continuous_runtime import iter_evaluate
+    from src.vlnce_src.closeloop_util import initialize_env_eval, setup, is_dist_avail_and_initialized
+    from src.vlnce_src.dino_monitor_online import DinoMonitor
+    from src.vlnce_src.terminal_service import connect_terminal
+    from src.vlnce_src.assist import Assist
+
+    directory = Path(os.environ["AHS_DATA_DIRECTORY"])
+    run = Path(args.eval_save_path)
+    run.mkdir(parents=True, exist_ok=True)
+    args.trajcorr_mode = "off"
+    args.enable_ncn = False
+    seed = int(os.getenv("AHS_SEED", "20261220"))
+    weights = dict(progress=float(os.getenv("AHS_PROGRESS_WEIGHT", "1.0")),
+                   time=float(os.getenv("AHS_TIME_WEIGHT", "0.1")),
+                   request=float(os.getenv("AHS_REQUEST_WEIGHT", "0.2")),
+                   success=40., oracle=20., failure=10., collision=20.)
+    setup()
+    if is_dist_avail_and_initialized():
+        torch.distributed.destroy_process_group()
+    args.DistributedDataParallel = False
+    terminal = connect_terminal()
+    if terminal is None:
+        raise RuntimeError("Training requires the deployed Jetson terminal")
+    wrapper = MatchProfileTravelModelWrapper(model_args, data_args, terminal)
+    wrapper.dino_moinitor = DinoMonitor.get_instance()
+    assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
+    validate_only = os.getenv("AHS_VALIDATE_ONLY") == "1"
+    if validate_only:
+        env = initialize_env_eval(args.dataset_path, str(run), str(directory / "validation_online.json"))
+        sampler = EpisodeSampler(env, directory, seed, validation=True)
+        trace = TrainingTracePool(directory, seed, validation=True)
+        policy = MaskablePPO.load(os.environ["AHS_RESUME"], device="cpu")
+        from src.vlnce_src.continuous_runtime import evaluate
+        try:
+            evaluate(wrapper, assist, env, run, run/"validation.jsonl", run/"validation_summary.json",
+                     trace, True, mode="match", match_scheduler=policy, batch_selector=sampler,
+                     save_trajectories=False)
+        finally:
+            env.delete_VectorEnvUtil()
+        return
+    env = initialize_env_eval(args.dataset_path, str(run), str(directory / "train_online.json"))
+    sampler = EpisodeSampler(env, directory, seed)
+    trace = TrainingTracePool(directory, seed)
+    tag = str(time.time_ns())
+    runtime = iter_evaluate(wrapper, assist, env, run, run/f"train_{tag}.jsonl",
+                            run/f"train_{tag}_summary.json", trace, True, mode="match",
+                            training=True, batch_selector=sampler, save_trajectories=False)
+    gym_env = AHSRuntimeEnv(runtime, weights)
+    checkpoint = os.getenv("AHS_RESUME")
+    n_steps = int(os.getenv("AHS_ROLLOUT_STEPS", "256"))
+    total_steps = int(os.getenv("AHS_TOTAL_STEPS", "10000"))
+    if checkpoint:
+        ppo = MaskablePPO.load(checkpoint, env=gym_env, device="cpu")
+        rng_path = Path(checkpoint).with_suffix(".rng.json")
+        if rng_path.is_file():
+            import ast
+            states = json.loads(rng_path.read_text())
+            sampler.rng.setstate(ast.literal_eval(states["navigation"]))
+            trace.rng.setstate(ast.literal_eval(states["network"]))
+            random.setstate(ast.literal_eval(states["python"]))
+            torch.random.set_rng_state(torch.tensor(states["torch"], dtype=torch.uint8))
+            if "numpy" in states:
+                name, keys, position, has_gauss, cached = states["numpy"]
+                np.random.set_state((name, np.asarray(keys, dtype=np.uint32), position, has_gauss, cached))
+            if states.get("cuda") and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all([torch.tensor(v, dtype=torch.uint8) for v in states["cuda"]])
+    else:
+        ppo = MaskablePPO("MlpPolicy", gym_env, n_steps=n_steps, batch_size=min(64, n_steps),
+                          gamma=0.99, learning_rate=3e-4, ent_coef=0.01, seed=seed,
+                          verbose=1, device="cpu")
+    (run/f"training_config_{tag}.json").write_text(json.dumps(dict(seed=seed, weights=weights,
+                                n_steps=n_steps, total_steps=total_steps, resumed_from=checkpoint,
+                                state_version=2, action_order=["STOP_REQUEST", "STOP_NO_REQUEST",
+                                                               "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST"]), indent=2))
+    class RecoverableCheckpoint(CheckpointCallback):
+        def _on_step(self):
+            result = super()._on_step()
+            if self.n_calls % self.save_freq == 0:
+                path = Path(self._checkpoint_path(extension="zip")).with_suffix(".rng.json")
+                save_rng(path)
+            return result
+
+    def save_rng(path):
+        name, keys, position, has_gauss, cached = np.random.get_state()
+        path.write_text(json.dumps(dict(navigation=repr(sampler.rng.getstate()),
+                                        network=repr(trace.rng.getstate()),
+                                        python=repr(random.getstate()),
+                                        torch=torch.random.get_rng_state().tolist(),
+                                        numpy=[name, keys.tolist(), position, has_gauss, cached],
+                                        cuda=[v.tolist() for v in torch.cuda.get_rng_state_all()] if torch.cuda.is_available() else [],
+                                        note="resume starts a new episode, not a partial flight")))
+
+    try:
+        ppo.learn(total_timesteps=total_steps, reset_num_timesteps=not bool(checkpoint),
+                  callback=RecoverableCheckpoint(save_freq=max(n_steps, 1024), save_path=str(run/"checkpoints"),
+                                                 name_prefix="ahs", verbose=1))
+        output = run/f"ahs_{ppo.num_timesteps}_steps.zip"
+        ppo.save(output)
+        save_rng(output.with_suffix(".rng.json"))
+    finally:
+        gym_env.close()
+        env.delete_VectorEnvUtil()
+
+
+if __name__ == "__main__":
+    main()

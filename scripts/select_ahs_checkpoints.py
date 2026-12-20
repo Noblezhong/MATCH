@@ -1,0 +1,53 @@
+"""Select one checkpoint per seed using independent validation only."""
+import argparse
+import json
+from pathlib import Path
+
+
+def validation_score(summary, weights):
+    # Initial NE, the mandatory first request and initial waiting cost are
+    # shared constants across policies on this fixed validation set.
+    success, oracle, collision = summary["SR"], summary["OSR"], summary["CR"]
+    return (-weights["progress"]*summary["NE_m"] - weights["time"]*summary["mean_logical_E2E_s"]
+            - weights["request"]*summary["mean_requests"] + weights["success"]*success
+            + weights["oracle"]*(oracle - success) - weights["failure"]*(1.0 - oracle)
+            - weights["collision"]*collision)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("experiment", type=Path)
+    parser.add_argument("--expected", type=int, required=True)
+    args = parser.parse_args()
+    selected = []
+    for seed in sorted(args.experiment.glob("seed_*")):
+        choices = []
+        for stage in sorted(seed.glob("target_*")):
+            metrics = stage/"validation/metrics.json"
+            checkpoint = stage/"completed_model.txt"
+            if not metrics.is_file() or not checkpoint.is_file():
+                continue
+            data = json.loads(metrics.read_text())
+            if data["episodes"] != args.expected:
+                raise ValueError(f"Incomplete validation results: {metrics}")
+            summary = data["summary"]
+            configs = sorted((stage/"train").glob("training_config_*.json"))
+            weights = json.loads(configs[-1].read_text())["weights"]
+            model = Path(checkpoint.read_text().strip())
+            if not model.is_file():
+                raise FileNotFoundError(model)
+            choices.append(dict(model=str(model), metrics=str(metrics), score=validation_score(summary, weights),
+                                SR=summary["SR"], OSR=summary["OSR"], CR=summary["CR"],
+                                E2E=summary["mean_logical_E2E_s"], NE=summary["NE_m"]))
+        if not choices:
+            raise ValueError(f"No valid checkpoint for {seed}")
+        selected.append(dict(seed=seed.name, selected=max(choices,key=lambda row: row["score"]),
+                             candidates=choices))
+    if not selected:
+        raise ValueError("No seed evaluations available")
+    (args.experiment/"selected_models.json").write_text(json.dumps(selected, indent=2)+"\n")
+    print(json.dumps(selected, indent=2))
+
+
+if __name__ == "__main__":
+    main()
