@@ -60,6 +60,8 @@ class EpisodeSampler:
         for row in manifest["episodes"]:
             if row["online_ready"] and row["split"] == ("validation" if validation else "train"):
                 if row["uuid"] not in self.data:
+                    if validation:
+                        continue
                     raise ValueError(f"Missing runtime task {row['uuid']}")
                 groups[(row["scene"], row["length_band"])].append(row["uuid"])
         self.groups = [sorted(v) for _, v in sorted(groups.items())]
@@ -177,16 +179,20 @@ def main():
     assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
     validate_only = os.getenv("AHS_VALIDATE_ONLY") == "1"
     if validate_only:
-        env = initialize_env_eval(args.dataset_path, str(run), str(directory / "validation_online.json"))
+        validation_index = os.getenv("AHS_VALIDATION_INDEX", str(directory / "validation_online.json"))
+        env = initialize_env_eval(args.dataset_path, str(run), validation_index)
         sampler = EpisodeSampler(env, directory, seed, validation=True)
         trace = TrainingTracePool(directory, seed, validation=True)
         policy = MaskablePPO.load(os.environ["AHS_RESUME"], device="cpu")
-        (run/"validation_config.json").write_text(json.dumps(dict(**provenance, checkpoint=os.environ["AHS_RESUME"]), indent=2))
+        segment = str(time.time_ns())
+        (run/"segments").mkdir(exist_ok=True)
+        (run/f"validation_config_{segment}.json").write_text(json.dumps(
+            dict(**provenance, checkpoint=os.environ["AHS_RESUME"], index=validation_index), indent=2))
         if getattr(policy, "ahs_state_version", None) != 2:
             raise ValueError("AHS checkpoint does not use the current state contract")
         from src.vlnce_src.continuous_runtime import evaluate
         try:
-            evaluate(wrapper, assist, env, run, run/"validation.jsonl", run/"validation_summary.json",
+            evaluate(wrapper, assist, env, run, run/"segments"/f"attempt_{segment}.jsonl", run/f"validation_summary_{segment}.json",
                      trace, True, mode="match", match_scheduler=policy, batch_selector=sampler,
                      save_trajectories=False)
         finally:

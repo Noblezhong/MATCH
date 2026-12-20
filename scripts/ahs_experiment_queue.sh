@@ -40,7 +40,7 @@ for seed in "${seeds[@]}"; do
         export AHS_RESUME="$resume"
         export AHS_TOTAL_STEPS="$(( target - resume_steps > 0 ? target - resume_steps : 1 ))"
         printf '%s seed=%s target=%s attempt=%s resume=%s\n' "$(date -Is)" "$seed" "$target" "$attempt" "$resume" | tee "$AHS_EXPERIMENT_ROOT/status.txt"
-        if bash "$repo/scripts/run_ahs_training.sh" > "$stage_dir/train_attempt_$attempt.log" 2>&1; then
+        if "${PYTHON_BIN:-python}" "$repo/scripts/airsim_watchdog.py" --log "$stage_dir/train_attempt_$(date +%s)_$attempt.log" --progress "$AHS_RUN_DIRECTORY" -- bash "$repo/scripts/run_ahs_training.sh"; then
           previous="$(find "$AHS_RUN_DIRECTORY" -maxdepth 1 -name 'ahs_*_steps.zip' -print | sort -V | tail -1)"
           if [[ -s "$previous" ]]; then
             printf '%s\n' "$previous" > "$stage_dir/completed_model.txt"
@@ -56,18 +56,20 @@ for seed in "${seeds[@]}"; do
     if [[ ! -s "$AHS_RUN_DIRECTORY/metrics.json" ]]; then
       mkdir -p "$AHS_RUN_DIRECTORY"
       printf '%s validation seed=%s target=%s\n' "$(date -Is)" "$seed" "$target" | tee "$AHS_EXPERIMENT_ROOT/status.txt"
-      for attempt in 1 2 3; do
-        if AHS_VALIDATE_ONLY=1 bash "$repo/scripts/run_ahs_training.sh" > "$stage_dir/validation_attempt_$attempt.log" 2>&1; then
-          "${PYTHON_BIN:-python}" "$MATCH_ROOT/scripts/compute_metrics.py" --input "$AHS_RUN_DIRECTORY/validation.jsonl" \
-            --eval-dir "$AHS_RUN_DIRECTORY" --method match --expected-episodes "$validation_count" --output "$AHS_RUN_DIRECTORY/metrics.json"
-          "${PYTHON_BIN:-python}" - "$AHS_RUN_DIRECTORY/metrics.json" "$validation_count" <<'PY'
+      for attempt in 1 2 3 4 5; do
+        missing="$("${PYTHON_BIN:-python}" "$repo/scripts/prepare_ahs_validation.py" --directory "$AHS_RUN_DIRECTORY" --index "$AHS_DATA_DIRECTORY/validation_online.json")"
+        printf '%s validation seed=%s target=%s missing=%s attempt=%s\n' "$(date -Is)" "$seed" "$target" "$missing" "$attempt" | tee "$AHS_EXPERIMENT_ROOT/status.txt"
+        [[ "$missing" == 0 ]] && break
+        AHS_VALIDATE_ONLY=1 AHS_VALIDATION_INDEX="$AHS_RUN_DIRECTORY/pending_index.json"           "${PYTHON_BIN:-python}" "$repo/scripts/airsim_watchdog.py" --log "$stage_dir/validation_attempt_$(date +%s)_$attempt.log"           --progress "$AHS_RUN_DIRECTORY" -- bash "$repo/scripts/run_ahs_training.sh" || true
+      done
+      missing="$("${PYTHON_BIN:-python}" "$repo/scripts/prepare_ahs_validation.py" --directory "$AHS_RUN_DIRECTORY" --index "$AHS_DATA_DIRECTORY/validation_online.json")"
+      [[ "$missing" == 0 ]] || exit 1
+      "${PYTHON_BIN:-python}" "$MATCH_ROOT/scripts/compute_metrics.py" --input "$AHS_RUN_DIRECTORY/validation.jsonl"         --eval-dir "$AHS_RUN_DIRECTORY" --method match --expected-episodes "$validation_count" --output "$AHS_RUN_DIRECTORY/metrics.json"
+      "${PYTHON_BIN:-python}" - "$AHS_RUN_DIRECTORY/metrics.json" "$validation_count" <<'PY_VERIFY'
 import json, sys
 report = json.load(open(sys.argv[1]))
 assert report["episodes"] == int(sys.argv[2]), report["episodes"]
-PY
-          break
-        fi
-      done
+PY_VERIFY
       [[ -s "$AHS_RUN_DIRECTORY/metrics.json" ]] || exit 1
     fi
   done
