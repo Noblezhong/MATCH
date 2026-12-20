@@ -7,6 +7,7 @@ from src.common.param import args
 from src.vlnce_src.aerodpo_eval_contract import resolve_aerodpo_stop
 from src.vlnce_src.closeloop_util import target_distance_increasing_for_10frames
 from src.vlnce_src.trajcorr_apply import TcmRuntime
+from src.vlnce_src.terminal_service import TerminalClient, ahs_action_mask
 
 NCN_BANDWIDTH_BPS = 25_000_000.0
 AHS_ACTIONS = ("STOP_REQUEST", "STOP_NO_REQUEST", "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST")
@@ -33,20 +34,43 @@ class MatchEpisode:
         self.ncn_early_end = False
         self.terminal_reason = None
 
-    def decide(self, remaining, active):
-        bandwidth = self.planner.trace.bandwidth_at_ms(self.clock.now_ms)
+    def policy_inputs(self, remaining, active):
+        now = self.clock.now_ms
+        bandwidth = self.planner.trace.bandwidth_at_ms(now)
         inflight = self.planner.has_applicable_inflight()
-        age = self.clock.now_ms - active.submitted_logical_ms if active else 0.0
         drift = (np.linalg.norm(np.asarray(active.observation_pose) - self.state.current_sim_pose())
                  if active else 0.0)
+        # Estimate using only the submitted uplink cost and previously applied
+        # inference times. Fast Eval can internally know future events.
+        estimated_service_ms = getattr(self, "estimated_service_ms", 500.0)
+        if active is not None and active.request_id != getattr(self, "last_latency_id", None):
+            observed = float(getattr(active, "edge_service_ms", estimated_service_ms))
+            estimated_service_ms = 0.8 * estimated_service_ms + 0.2 * observed
+            self.estimated_service_ms = estimated_service_ms
+            self.last_latency_id = active.request_id
+        with self.planner._changed:
+            pending = [j for j in self.planner.jobs
+                       if j.snapshot.request_id > self.planner._latest_applied_id]
+            estimated = min((max(0.0, j.arrival + estimated_service_ms - now)
+                             for j in pending), default=0.0)
         observation = np.clip(np.array([
             remaining / 7.0, bandwidth / 1e8, float(inflight),
-            age / 5000.0, drift / float(args.scheduler_drift_norm_m or 2.5),
-        ], dtype=np.float32), -10, 10)
-        selected, _ = self.scheduler.predict(observation, deterministic=True)
+            drift / float(args.scheduler_drift_norm_m or 2.5), estimated / 5000.0,
+        ], dtype=np.float32), 0, 10)
+        mask = ahs_action_mask(remaining, inflight)
+        return observation, mask
+
+    def decide(self, remaining, active, selected=None):
+        observation, mask = self.policy_inputs(remaining, active)
+        inflight = bool(observation[2])
+        if selected is None:
+            selected, _ = self.scheduler.predict(observation, deterministic=True, action_masks=mask)
+            if isinstance(self.scheduler, TerminalClient):
+                self.clock.advance_blocking(self.scheduler.last_policy_ms)
+                self.clock.exclude_wall_time(self.scheduler.last_policy_transport_ms)
         action = int(selected)
-        if remaining <= 0 and action >= 2:
-            action = 0
+        if not mask[action]:
+            raise ValueError(f"Illegal masked AHS action {action} for {mask}")
         idle = action == 1 and not inflight
         if idle and self.idle_retry:
             action = 0
@@ -56,6 +80,7 @@ class MatchEpisode:
         self.write(dict(record_type="scheduler", scheduler_action=AHS_ACTIONS[action],
                         ppo_action=AHS_ACTIONS[int(selected)], buffer_remaining=remaining,
                         control_step=self.planner.control_step(), inflight=inflight,
+                        scheduler_observation=observation.tolist(), scheduler_action_mask=mask,
                         **self.clock.metadata()))
         return action in (0, 2), action >= 2
 

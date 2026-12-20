@@ -344,14 +344,8 @@ class RuleBasedScheduler:
     """Choose request events and movement independently."""
 
     def decide(self, buffer_remaining, space_shift_m, consumed_waypoint):
-        request_reason = None
-        if buffer_remaining == 0:
-            request_reason = "buffer_empty"
-        elif buffer_remaining == 3 and consumed_waypoint:
-            request_reason = "buffer_low"
-
-        move = buffer_remaining > 0 and space_shift_m < 3.0
-        return request_reason, move
+        from src.vlnce_src.terminal_service import rule_decision
+        return rule_decision(buffer_remaining, space_shift_m, consumed_waypoint)
 
 
 def eval(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path,

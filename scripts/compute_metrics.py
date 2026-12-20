@@ -558,6 +558,74 @@ EXTRACTORS = {
 }
 
 
+def merged_intervals(intervals, end):
+    merged = []
+    for start, stop in sorted((max(0., a), min(end, b)) for a, b in intervals if a < b):
+        if start >= stop:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], stop)
+        else:
+            merged.append([start, stop])
+    return merged
+
+
+def episode_overlap(records, end):
+    """Intersection of unioned flight with upload and compute intervals."""
+    flight, uploads, computation = [], {}, []
+    request_end = {}
+    request_count = 0
+    for record in records:
+        kind = record.get("record_type")
+        if kind == "execution" and "action_start_logical_ms" in record:
+            flight.append((record["action_start_logical_ms"], record["action_end_logical_ms"]))
+        elif kind == "request":
+            request_count += 1
+            uploads[record["request_id"]] = (record["uplink_start_logical_ms"], record["edge_arrival_logical_ms"])
+        elif kind == "edge_compute" and "compute_start_logical_ms" in record:
+            computation.append((record["compute_start_logical_ms"], record["result_ready_logical_ms"]))
+        elif kind in ("retired_request", "request_timeout"):
+            request_end[record["request_id"]] = record["logical_elapsed_ms"]
+    network = [(a, min(b, request_end.get(uid, end))) for uid, (a, b) in uploads.items()]
+    moving = merged_intervals(flight, end)
+    overlap = 0.
+    i = j = 0
+    busy = merged_intervals(network + computation, end)
+    while i < len(moving) and j < len(busy):
+        a, b = moving[i]
+        c, d = busy[j]
+        overlap += max(0., min(b, d) - max(a, c))
+        if b < d:
+            i += 1
+        else:
+            j += 1
+    return overlap / end if end > 0 else 0., request_count
+
+
+def collect_overlap_metrics(inputs, method):
+    pending, completed = defaultdict(list), {}
+    for path in inputs:
+        for _, row in _jsonl_records(path):
+            if row is None:
+                continue
+            ep = _episode_id(row)
+            if not ep:
+                continue
+            if row.get("record_type") == "request" and row.get("request_id") == 0:
+                pending[ep].clear()
+            pending[ep].append(row)
+            if row.get("record_type") == "episode_end":
+                completed[ep] = pending.pop(ep)
+    values = {}
+    for ep, rows in completed.items():
+        end = float(rows[-1]["logical_elapsed_ms"])
+        if method == "stopgo":
+            values[ep] = (0., sum(r.get("record_type") == "request" for r in rows) or None)
+        elif rows[-1].get("control_steps") == 0 or any(r.get("record_type") == "execution" and "action_start_logical_ms" in r for r in rows):
+            values[ep] = episode_overlap(rows, end)
+    return values
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path,
@@ -642,6 +710,17 @@ def main() -> None:
     result = build_result(args.input, method, terminals, events, records, invalid, eval_dir,
                           wait_denominator=args.wait_denominator,
                           expected_episodes=args.expected_episodes if args.expected_episodes is not None else 1418-len(excluded))
+    overlaps = collect_overlap_metrics(inputs, method)
+    for episode in result["episode_details"]:
+        if episode["episode_id"] in overlaps:
+            ratio, count = overlaps[episode["episode_id"]]
+            episode["flight_edge_overlap_ratio"] = ratio
+            episode["request_count"] = count
+    result["summary"]["flight_edge_overlap_ratio"] = _fmean(
+        [e["flight_edge_overlap_ratio"] for e in result["episode_details"] if "flight_edge_overlap_ratio" in e])
+    result["summary"]["mean_requests"] = _fmean(
+        [e["request_count"] for e in result["episode_details"] if e.get("request_count") is not None])
+    result["summary"]["overlap_episode_count"] = sum("flight_edge_overlap_ratio" in e for e in result["episode_details"])
     result["inputs"] = [str(path) for path in inputs]
     result["excluded_episode_ids"] = sorted(excluded)
     result["duplicate_terminals_resolved_by_latest_segment"] = duplicate_terminals

@@ -5,11 +5,12 @@ from src.model_wrapper.utils.travel_util import *
 from src.vlnce_src.dino_monitor_online import DinoMonitor
 
 class TravelModelWrapper(BaseModelWrapper):
-    def __init__(self, model_args, data_args):
+    def __init__(self, model_args, data_args, *, load_trajectory=True):
         self.tokenizer, self.model, self.image_processor = load_model(model_args)
-        self.traj_model = load_traj_model(model_args)
+        self.traj_model = load_traj_model(model_args) if load_trajectory else None
         self.model.to(torch.bfloat16)
-        self.traj_model.to(dtype=torch.bfloat16, device=self.model.device)
+        if self.traj_model is not None:
+            self.traj_model.to(dtype=torch.bfloat16, device=self.model.device)
         self.dino_moinitor = None
         self.model_args = model_args
         self.data_args = data_args
@@ -61,7 +62,8 @@ class TravelModelWrapper(BaseModelWrapper):
     
     def eval(self):
         self.model.eval()
-        self.traj_model.eval()
+        if self.traj_model is not None:
+            self.traj_model.eval()
         
     def run(self, inputs, episodes, rot_to_targets):
         waypoints_llm_new = self.run_llm_model(inputs)

@@ -212,10 +212,8 @@ class AirVLNSimulatorClientTool:
                 socket_client.address._host,
                 list(zip(self.machines_info[index]['open_scenes'], self.machines_info[index]['gpus'])),
             )
-            if self.fast_eval:
-                result = socket_client.call('reopen_scenes', *reopen_args, self.fast_eval_speedup)
-            else:
-                result = socket_client.call('reopen_scenes', *reopen_args)
+            clock_speed = self.fast_eval_speedup if self.fast_eval else 1.0
+            result = socket_client.call('reopen_scenes', *reopen_args, clock_speed)
             if result[0] == False:
                 logger.error(f'打开场景失败，机器: {socket_client.address._host}:{socket_client.address._port}')
                 raise Exception('打开场景失败')

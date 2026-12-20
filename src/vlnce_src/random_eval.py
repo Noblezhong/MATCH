@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.vlnce_src import continue_eval as base
 globals().update({k: v for k, v in vars(base).items() if not k.startswith('__') and k != 'eval'})
 from src.vlnce_src.continuous_runtime import evaluate
+from src.vlnce_src.terminal_service import random_decision
 
 class RandomScheduler:
     ACTIONS = ('CONTINUE_ONLY', 'CONTINUE_AND_REQUEST', 'STOP_ONLY', 'STOP_AND_REQUEST')
@@ -15,9 +16,7 @@ class RandomScheduler:
         self.rng = random.Random(seed)
 
     def decide(self, buffer_remaining, active_state_drift_m=0, planner_has_inflight=False):
-        action = self.rng.choice(self.ACTIONS)
-        move = action.startswith('CONTINUE') and buffer_remaining > 0
-        return SimpleNamespace(action=action, request='REQUEST' in action, move=move, idle_ms=0 if move else 1000)
+        return SimpleNamespace(**random_decision(self.rng, buffer_remaining))
 
 def eval(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints):
     return evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_path, summary_path, bandwidth_trace, enable_comm_delay, chunk_waypoints, mode='random')

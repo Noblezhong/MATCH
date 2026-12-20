@@ -287,6 +287,10 @@ class TcmRuntime:
             tcm_extra["trajcorr_fallback_reason"] = "dones_after_refresh"
             return None
 
+        # Normal trajectory inference may still occupy the terminal when a
+        # coarse-only event triggers correction at a control boundary.
+        if preserve_return_time and clock.enabled:
+            clock.advance_to(base_result.ready_logical_ms)
         regen_start = time.perf_counter()
         try:
             front_frame = eval_env.get_trajcorr_front_rgb_observation()[0]
@@ -312,7 +316,9 @@ class TcmRuntime:
             self.stats.correction_fallbacks["regeneration_value_error"] += 1
             tcm_extra["trajcorr_fallback_reason"] = "regeneration_value_error"
             return None
-        regen_ms = float((time.perf_counter() - regen_start) * 1000.0)
+        transport_ms = max(0.0, float(profile.get("transport_ms", 0.0)))
+        clock.exclude_wall_time(transport_ms)
+        regen_ms = max(0.0, float((time.perf_counter() - regen_start) * 1000.0) - transport_ms)
         clock.advance_blocking(regen_ms)
 
         waypoints = np.asarray(world_waypoints[0]).tolist()

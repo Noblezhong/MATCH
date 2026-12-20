@@ -1,5 +1,8 @@
 """MATCH entry point using the shared continuous evaluation loop."""
 import os
+import time
+
+import numpy as np
 import sys
 from pathlib import Path
 
@@ -16,18 +19,58 @@ from src.vlnce_src.dino_monitor_online import DinoMonitor
 from src.vlnce_src.fast_eval_time import as_bool, configure_fast_eval_output
 from src.vlnce_src.ncn_service import JetsonNCNClient
 from src.vlnce_src.trajcorr_apply import TrajcorrMixin
+from src.vlnce_src.terminal_service import connect_terminal
 
 
 class MatchProfileTravelModelWrapper(TrajcorrMixin, ProfileTravelModelWrapper):
-    pass
+    def __init__(self, model_args, data_args, terminal=None):
+        self.terminal = terminal
+        super().__init__(model_args, data_args, load_trajectory=terminal is None)
+
+    def run_profiled(self, inputs, episodes, rot_to_targets):
+        if self.terminal is None:
+            return super().run_profiled(inputs, episodes, rot_to_targets)
+        self._sync_cuda()
+        start = time.perf_counter()
+        coarse = self.run_llm_model(inputs)
+        self._sync_cuda()
+        vlm_ms = (time.perf_counter() - start) * 1000.
+        goals = self.coarse_to_world_goals(episodes, coarse, rot_to_targets)
+        points, terminal_ms, transport_ms = [], 0., 0.
+        for episode, vector, rotation in zip(episodes, coarse, rot_to_targets):
+            first, last = episode[0], episode[-1]
+            first_rot = np.asarray(first["sensors"]["imu"]["rotation"])
+            last_rot = np.asarray(last["sensors"]["imu"]["rotation"])
+            local = last_rot.T @ first_rot @ (np.asarray(rotation) @ vector if rotation is not None else vector)
+            rgb = next(item["rgb"][0] for item in reversed(episode) if "rgb" in item)
+            trajectory, service, wall = self.terminal.trajectory(rgb, local, last["sensors"]["state"]["position"], last_rot)
+            points.append(trajectory)
+            terminal_ms += service
+            transport_ms += max(0., wall - service)
+        return np.asarray(points), dict(llm_latency_ms=vlm_ms, traj_latency_ms=terminal_ms,
+                                       llm_output=coarse.tolist(), coarse_local=coarse.tolist(),
+                                       coarse_goal_world=goals, transport_ms=transport_ms)
+
+    def regenerate_trajectory(self, episodes, front_rgb, coarse_goal_world, coarse_local, observation_pose):
+        if self.terminal is None:
+            return super().regenerate_trajectory(episodes, front_rgb, coarse_goal_world, coarse_local, observation_pose)
+        last = episodes[0][-1]
+        pose = last["sensors"]["state"]["position"]
+        rotation = last["sensors"]["imu"]["rotation"]
+        trajectory, profile, service, wall = self.terminal.correct_trajectory(
+            front_rgb, pose, rotation, coarse_goal_world, coarse_local, observation_pose)
+        return [trajectory], dict(trajcorr_latency_ms=service, transport_ms=max(0., wall-service),
+                                  virtual_goal_world=profile["virtual_goal_world"][0],
+                                  original_coarse_norm_m=profile["original_coarse_norm_m"][0],
+                                  trajcorr_coarse_norm_m=profile["trajcorr_coarse_norm_m"][0],
+                                  p5_to_virtual_goal_m=profile["p5_to_virtual_goal_m"][0])
+
 
 
 def main():
-    from stable_baselines3 import PPO
-    from src.vlnce_src.drl_ac_policy import SplitACPolicy  # Required by saved Pilot11 models.
-
-    if not args.scheduler_model_path:
-        raise ValueError("--scheduler_model_path is required for MATCH")
+    terminal = connect_terminal()
+    if terminal is None and not args.scheduler_model_path:
+        raise ValueError("--scheduler_model_path or MATCH_TERMINAL_HOST is required for MATCH")
     ncn = None
     if as_bool(args.enable_ncn):
         ncn = JetsonNCNClient(os.getenv("NCN_HOST", "192.168.105.13"), int(os.getenv("NCN_PORT", "29113")))
@@ -45,10 +88,14 @@ def main():
         torch.distributed.destroy_process_group()
     args.DistributedDataParallel = False
 
-    model = MatchProfileTravelModelWrapper(model_args=model_args, data_args=data_args)
+    model = MatchProfileTravelModelWrapper(model_args=model_args, data_args=data_args, terminal=terminal)
     model.dino_moinitor = DinoMonitor.get_instance()
     assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
-    scheduler = PPO.load(args.scheduler_model_path, device="cuda" if torch.cuda.is_available() else "cpu")
+    if terminal is not None:
+        scheduler = terminal
+    else:
+        from sb3_contrib import MaskablePPO
+        scheduler = MaskablePPO.load(args.scheduler_model_path, device="cpu")
     evaluate(
         model, assist, env, args.eval_save_path, profile_dir / f"match_{args.make_dir_time}.jsonl",
         profile_dir / f"match_{args.make_dir_time}_summary.json", trace,

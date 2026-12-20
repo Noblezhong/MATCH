@@ -40,6 +40,16 @@ class MatchHandoffTest(unittest.TestCase):
         self.assertIsNone(self.planner.poll_result())
         self.assertFalse(self.planner.has_applicable_inflight())
 
+    def test_split_coarse_can_trigger_tcm_before_normal_waypoints(self):
+        job = self.job(1, 2200)
+        job.result.coarse_ready_logical_ms = 2000
+        self.clock.advance_to(2000)
+        self.assertIsNone(self.planner.poll_result())
+        self.assertIsNone(self.planner.poll_coarse_for_correction(lambda _: False))
+        result = self.planner.poll_coarse_for_correction(lambda _: True)
+        self.assertIs(result, job.result)
+        self.assertFalse(self.planner.has_applicable_inflight())
+
     def test_takeover_cancels_old_retries_and_keeps_edge_busy_until_end(self):
         self.job(2, 2500)
         self.planner.compute_end = 2500
@@ -68,12 +78,18 @@ class MatchHandoffTest(unittest.TestCase):
         self.assertEqual(self.match.decide(4, None), (True, False))
         self.assertEqual(self.clock.now_ms, 1000)
 
-    def test_ahs_may_submit_while_another_request_is_inflight(self):
+    def test_ahs_masks_requests_while_inflight(self):
         self.job(1, 500)
-        self.scheduler.predict.return_value = (2, None)
-        self.assertEqual(self.match.decide(4, None), (True, True))
+        self.scheduler.predict.return_value = (3, None)
+        self.assertEqual(self.match.decide(4, None), (False, True))
         self.assertEqual(self.scheduler.predict.call_args.args[0][2], 1)
-        self.assertEqual(self.match.decide(0, None), (True, False))
+        self.assertEqual(self.scheduler.predict.call_args.kwargs["action_masks"], [False, True, False, True])
+        self.scheduler.predict.return_value = (1, None)
+        self.assertEqual(self.match.decide(0, None), (False, False))
+        self.assertEqual(self.scheduler.predict.call_args.kwargs["action_masks"], [False, True, False, False])
+        self.scheduler.predict.return_value = (2, None)
+        with self.assertRaises(ValueError):
+            self.match.decide(4, None)
 
     def test_initial_upload_resumes_after_zero_bandwidth_without_choosing_ncn(self):
         self.trace.bandwidth_at_ms = lambda _: 0
