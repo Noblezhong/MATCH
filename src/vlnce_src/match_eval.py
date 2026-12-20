@@ -68,6 +68,10 @@ class MatchProfileTravelModelWrapper(TrajcorrMixin, ProfileTravelModelWrapper):
 
 
 def main():
+    label = os.getenv("MATCH_EVAL_LABEL", "match")
+    if label == "ahs_only":
+        args.trajcorr_mode = "off"
+        args.enable_ncn = False
     terminal = connect_terminal()
     if terminal is None and not args.scheduler_model_path:
         raise ValueError("--scheduler_model_path or MATCH_TERMINAL_HOST is required for MATCH")
@@ -76,7 +80,7 @@ def main():
         ncn = JetsonNCNClient(os.getenv("NCN_HOST", "192.168.105.13"), int(os.getenv("NCN_PORT", "29113")))
         ncn.check_ready()
 
-    configure_fast_eval_output(args, "match")
+    configure_fast_eval_output(args, label)
     profile_dir = Path(args.eval_save_path) / "profile_logs"
     profile_dir.mkdir(parents=True, exist_ok=True)
     trace = BandwidthTrace(args.comm_trace_csv_path or default_trace_path(), cycle=True)
@@ -96,9 +100,11 @@ def main():
     else:
         from sb3_contrib import MaskablePPO
         scheduler = MaskablePPO.load(args.scheduler_model_path, device="cpu")
+        if getattr(scheduler, "ahs_state_version", None) != 2:
+            raise ValueError("AHS checkpoint must use the current state contract")
     evaluate(
-        model, assist, env, args.eval_save_path, profile_dir / f"match_{args.make_dir_time}.jsonl",
-        profile_dir / f"match_{args.make_dir_time}_summary.json", trace,
+        model, assist, env, args.eval_save_path, profile_dir / f"{label}_{args.make_dir_time}.jsonl",
+        profile_dir / f"{label}_{args.make_dir_time}_summary.json", trace,
         as_bool(args.enable_comm_delay), mode="match", match_scheduler=scheduler, ncn_client=ncn,
     )
 

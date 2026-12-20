@@ -154,6 +154,8 @@ def serve(config):
     if config.scheduler_model_path:
         from sb3_contrib import MaskablePPO
         policy = MaskablePPO.load(config.scheduler_model_path, device="cpu")
+        if getattr(policy, "ahs_state_version", None) != 2:
+            raise ValueError("AHS checkpoint must use the current state contract")
     sessions = {}
     with socket.create_server((config.bind, config.port)) as server:
         print(f"Terminal ready on {config.bind}:{config.port}, trajectory={model is not None}", flush=True)
