@@ -38,10 +38,14 @@ def main():
                 raise FileNotFoundError(model)
             choices.append(dict(model=str(model), metrics=str(metrics), score=validation_score(summary, weights),
                                 SR=summary["SR"], OSR=summary["OSR"], CR=summary["CR"],
-                                E2E=summary["mean_logical_E2E_s"], NE=summary["NE_m"]))
+                                E2E=summary["mean_logical_E2E_s"], NE=summary["NE_m"],
+                                overlap=summary.get("flight_edge_overlap_ratio") or 0.0))
         if not choices:
             raise ValueError(f"No valid checkpoint for {seed}")
-        selected.append(dict(seed=seed.name, selected=max(choices,key=lambda row: row["score"]),
+        asynchronous = [row for row in choices if row["OSR"] > 0 and row["overlap"] > 0]
+        eligible = asynchronous or choices
+        selected.append(dict(seed=seed.name, selected=max(eligible,key=lambda row: row["score"]),
+                             selection_rule="validation reward among asynchronous policies" if asynchronous else "validation reward; no asynchronous policy observed",
                              candidates=choices))
     if not selected:
         raise ValueError("No seed evaluations available")
