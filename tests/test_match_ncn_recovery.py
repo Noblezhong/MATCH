@@ -76,7 +76,7 @@ class MatchHandoffTest(unittest.TestCase):
         self.assertEqual(self.match.decide(4, None), (False, False))
         self.planner.advance(1000)
         self.assertEqual(self.match.decide(4, None), (True, False))
-        self.assertEqual(self.clock.now_ms, 1000)
+        self.assertAlmostEqual(self.clock.now_ms, 1000, delta=5)
 
     def test_ahs_masks_requests_while_inflight(self):
         self.job(1, 500)

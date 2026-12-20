@@ -64,10 +64,13 @@ class MatchEpisode:
         observation, mask = self.policy_inputs(remaining, active)
         inflight = bool(observation[2])
         if selected is None:
+            prediction_start = time.perf_counter()
             selected, _ = self.scheduler.predict(observation, deterministic=True, action_masks=mask)
             if isinstance(self.scheduler, TerminalClient):
                 self.clock.advance_blocking(self.scheduler.last_policy_ms)
                 self.clock.exclude_wall_time(self.scheduler.last_policy_transport_ms)
+            else:
+                self.clock.advance_blocking((time.perf_counter() - prediction_start) * 1000.0)
         action = int(selected)
         if not mask[action]:
             raise ValueError(f"Illegal masked AHS action {action} for {mask}")
