@@ -179,7 +179,7 @@ def serve(config):
                             action = int(selected)
                         elif config.smoke_policy:
                             # Deterministic exercise policy for deployment tests only.
-                            order = (2, 0, 3, 1) if request["observation"][0] <= 3.0 / 7 else (3, 2, 0, 1)
+                            order = (2, 0, 3, 1) if request["observation"][0] <= 5.1 / 7 else (3, 2, 0, 1)
                             action = next(i for i in order if mask[i])
                         else:
                             raise RuntimeError("No AHS policy loaded")
