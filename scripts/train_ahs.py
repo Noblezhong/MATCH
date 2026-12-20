@@ -169,6 +169,8 @@ def main():
         sampler = EpisodeSampler(env, directory, seed, validation=True)
         trace = TrainingTracePool(directory, seed, validation=True)
         policy = MaskablePPO.load(os.environ["AHS_RESUME"], device="cpu")
+        if getattr(policy, "ahs_state_version", None) != 2:
+            raise ValueError("AHS checkpoint does not use the current state contract")
         from src.vlnce_src.continuous_runtime import evaluate
         try:
             evaluate(wrapper, assist, env, run, run/"validation.jsonl", run/"validation_summary.json",
@@ -190,6 +192,8 @@ def main():
     total_steps = int(os.getenv("AHS_TOTAL_STEPS", "10000"))
     if checkpoint:
         ppo = MaskablePPO.load(checkpoint, env=gym_env, device="cpu")
+        if getattr(ppo, "ahs_state_version", None) != 2:
+            raise ValueError("AHS checkpoint does not use the current state contract")
         rng_path = Path(checkpoint).with_suffix(".rng.json")
         if rng_path.is_file():
             import ast
@@ -207,6 +211,8 @@ def main():
         ppo = MaskablePPO("MlpPolicy", gym_env, n_steps=n_steps, batch_size=min(64, n_steps),
                           gamma=0.99, learning_rate=3e-4, ent_coef=0.01, seed=seed,
                           verbose=1, device="cpu")
+    ppo.ahs_state_version = 2
+    ppo.ahs_reward_weights = weights
     (run/f"training_config_{tag}.json").write_text(json.dumps(dict(seed=seed, weights=weights,
                                 n_steps=n_steps, total_steps=total_steps, resumed_from=checkpoint,
                                 state_version=2, action_order=["STOP_REQUEST", "STOP_NO_REQUEST",
