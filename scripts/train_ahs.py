@@ -147,7 +147,7 @@ class AHSRuntimeEnv(gym.Env):
             self.reward_log.close()
 
 
-def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
+def initialize_scheduler_policy(ppo, profiles, training_ids, seed, style="buffer", drift_norm_m=2.5):
     """Warm-start exploration with a simple nonblocking request policy.
 
     Only observations from the navigation training split are permitted.
@@ -155,6 +155,8 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
     """
     import torch
 
+    if style not in ("buffer", "buffer_and_shift"):
+        raise ValueError(f"Unknown scheduler initialization style: {style}")
     groups = defaultdict(list)
     for profile in profiles:
         with Path(profile).open() as stream:
@@ -168,9 +170,11 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
                     raise ValueError(f"Warm-start observation outside training split: {profile}")
                 remaining = int(record["buffer_remaining"])
                 inflight = bool(record["inflight"])
-                if remaining == 0:
+                large_shift = (style == "buffer_and_shift"
+                               and record["scheduler_observation"][3] * drift_norm_m >= 3.0)
+                if remaining == 0 or large_shift:
                     label = 1 if inflight else 0
-                elif remaining <= 2 and not inflight:
+                elif remaining <= (3 if style == "buffer_and_shift" else 2) and not inflight:
                     label = 2
                 else:
                     label = 3
@@ -194,7 +198,7 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
     policy = ppo.policy
     optimizer = torch.optim.Adam(policy.parameters(), lr=0.001)
     policy.set_training_mode(True)
-    for _ in range(8):
+    for _ in range(64 if style == "buffer_and_shift" else 8):
         indices = rng.permutation(len(labels))
         for start in range(0, len(indices), 128):
             batch = indices[start:start+128]
@@ -208,7 +212,7 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
     with torch.no_grad():
         distribution = policy.get_distribution(policy.obs_to_tensor(observations)[0], action_masks=masks)
         predicted = distribution.distribution.probs.argmax(dim=1).cpu().numpy()
-    return {"profiles": [str(path) for path in profiles], "examples_per_action": int(sample_count),
+    return {"profiles": [str(path) for path in profiles], "style": style, "examples_per_action": int(sample_count),
             "initialization_accuracy": float(np.mean(predicted == labels))}
 
 
@@ -330,7 +334,9 @@ def main():
     warmstart = getattr(ppo, "ahs_warmstart", None)
     if not checkpoint and os.getenv("AHS_WARMSTART_PROFILES"):
         profiles = json.loads(os.environ["AHS_WARMSTART_PROFILES"])
-        warmstart = initialize_scheduler_policy(ppo, profiles, set(sampler.data), seed)
+        warmstart = initialize_scheduler_policy(
+            ppo, profiles, set(sampler.data), seed, os.getenv("AHS_WARMSTART_STYLE", "buffer"),
+            drift_norm_m=float(args.scheduler_drift_norm_m or 2.5))
     ppo.ahs_warmstart = warmstart
     ppo.ahs_state_version = 2
     ppo.ahs_reward_weights = weights
