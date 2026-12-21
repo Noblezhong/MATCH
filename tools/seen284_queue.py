@@ -136,8 +136,9 @@ def process_mode(config, mode, rows, revision):
     record = dict(commit=revision, method=mode, dataset_sha256=sha(config.index),
                   trace_sha256=sha(config.trace), terminal_host=os.environ.get("MATCH_TERMINAL_HOST"),
                   terminal_port=os.environ.get("MATCH_TERMINAL_PORT"), sim_host=config.sim_host,
-                  waypoint_control_port=os.environ.get("MATCH_WAYPOINT_CONTROL_PORT"),
                   sim_port=config.sim_port, random_seed=config.random_seed, expected=284)
+    if os.environ.get("MATCH_WAYPOINT_CONTROL_PORT"):
+        record["waypoint_control_port"] = os.environ["MATCH_WAYPOINT_CONTROL_PORT"]
     existing = dest/"run_config.json"
     if existing.exists() and json.loads(existing.read_text()) != record:
         raise RuntimeError(f"Cannot resume run with different config: {dest}")

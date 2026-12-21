@@ -6,6 +6,7 @@ logical action duration. It owns neither navigation policy nor model inference.
 """
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -27,7 +28,7 @@ class WaypointControlServer:
         port = int(payload["scene_port"])
         if port not in self.scene_ports:
             raise ValueError("Scene port does not belong to this simulator lane")
-        if not 1 <= payload["speedup"] <= 10:
+        if not math.isfinite(payload["speedup"]) or payload["speedup"] <= 0:
             raise ValueError("Unsupported Fast Eval speed")
         client = airsim.MultirotorClient(ip="127.0.0.1", port=port, timeout_value=30)
         tool = self.simulator_tool([{"MACHINE_IP": "127.0.0.1", "open_scenes": [str(port)]}],
