@@ -175,10 +175,12 @@ def main():
     args.trajcorr_mode = "off"
     args.enable_ncn = False
     seed = int(os.getenv("AHS_SEED", "20261220"))
+    terminal_scale = float(os.getenv("AHS_TERMINAL_SCALE", "1.0"))
     weights = dict(progress=float(os.getenv("AHS_PROGRESS_WEIGHT", "1.0")),
                    time=float(os.getenv("AHS_TIME_WEIGHT", "0.1")),
                    request=float(os.getenv("AHS_REQUEST_WEIGHT", "0.2")),
-                   success=40., oracle=20., failure=10., collision=20.)
+                   success=40. * terminal_scale, oracle=20. * terminal_scale,
+                   failure=10. * terminal_scale, collision=20. * terminal_scale)
     setup()
     if is_dist_avail_and_initialized():
         torch.distributed.destroy_process_group()
