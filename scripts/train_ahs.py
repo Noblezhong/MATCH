@@ -188,27 +188,42 @@ def main():
     terminal = connect_terminal()
     if terminal is None:
         raise RuntimeError("Training requires the deployed Jetson terminal")
-    wrapper = MatchProfileTravelModelWrapper(model_args, data_args, terminal)
+    validate_only = os.getenv("AHS_VALIDATE_ONLY") == "1"
+    validation_method = os.getenv("AHS_VALIDATION_METHOD", "match")
+    if validation_method not in ("match", "rule") or (validation_method == "rule" and not validate_only):
+        raise ValueError("Rule-based is supported only for fixed validation")
+    if validation_method == "rule":
+        from src.model_wrapper.profile_travel_llm import ProfileTravelModelWrapper
+        wrapper = ProfileTravelModelWrapper(model_args, data_args)
+    else:
+        wrapper = MatchProfileTravelModelWrapper(model_args, data_args, terminal)
     wrapper.dino_moinitor = DinoMonitor.get_instance()
     assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
-    validate_only = os.getenv("AHS_VALIDATE_ONLY") == "1"
     if validate_only:
         validation_index = os.getenv("AHS_VALIDATION_INDEX", str(directory / "validation_online.json"))
         env = initialize_env_eval(args.dataset_path, str(run), validation_index)
         sampler = EpisodeSampler(env, directory, seed, validation=True)
         trace = TrainingTracePool(directory, seed, validation=True)
-        policy = MaskablePPO.load(os.environ["AHS_RESUME"], device="cpu")
+        policy = None
+        rule_scheduler = None
+        checkpoint = None
+        if validation_method == "match":
+            checkpoint = os.environ["AHS_RESUME"]
+            policy = MaskablePPO.load(checkpoint, device="cpu")
+            if getattr(policy, "ahs_state_version", None) != 2:
+                raise ValueError("AHS checkpoint does not use the current state contract")
+        else:
+            from src.vlnce_src.rule_based_eval import RuleBasedScheduler
+            rule_scheduler = RuleBasedScheduler()
         segment = str(time.time_ns())
         (run/"segments").mkdir(exist_ok=True)
         (run/f"validation_config_{segment}.json").write_text(json.dumps(
-            dict(**provenance, checkpoint=os.environ["AHS_RESUME"], index=validation_index), indent=2))
-        if getattr(policy, "ahs_state_version", None) != 2:
-            raise ValueError("AHS checkpoint does not use the current state contract")
+            dict(**provenance, checkpoint=checkpoint, index=validation_index, method=validation_method), indent=2))
         from src.vlnce_src.continuous_runtime import evaluate
         try:
             evaluate(wrapper, assist, env, run, run/"segments"/f"attempt_{segment}.jsonl", run/f"validation_summary_{segment}.json",
-                     trace, True, mode="match", match_scheduler=policy, batch_selector=sampler,
-                     save_trajectories=False)
+                     trace, True, mode=validation_method, match_scheduler=policy,
+                     rule_scheduler=rule_scheduler, batch_selector=sampler, save_trajectories=False)
         finally:
             env.delete_VectorEnvUtil()
         return
