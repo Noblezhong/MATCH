@@ -1,6 +1,7 @@
 """Select one checkpoint per seed using independent validation only."""
 import argparse
 import json
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -12,6 +13,43 @@ def validation_score(summary, weights):
             - weights["request"]*summary["mean_requests"] + weights["success"]*success
             + weights["oracle"]*(oracle - success) - weights["failure"]*(1.0 - oracle)
             - weights["collision"]*collision)
+
+
+
+def scheduler_action_distribution(profile):
+    """Count policy choices separately from actions corrected at execution."""
+    if not profile.is_file():
+        return None
+    chosen = Counter()
+    executed = Counter()
+    by_buffer = defaultdict(Counter)
+    inflight_decisions = 0
+    fallback_requests = 0
+    with profile.open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            if record.get("record_type") != "scheduler":
+                continue
+            action = record["scheduler_action"]
+            policy_action = record.get("ppo_action", action)
+            chosen[policy_action] += 1
+            executed[action] += 1
+            by_buffer[str(record["buffer_remaining"])][policy_action] += 1
+            inflight_decisions += bool(record.get("inflight", False))
+            fallback_requests += policy_action == "STOP_NO_REQUEST" and action == "STOP_REQUEST"
+    count = sum(chosen.values())
+    if not count:
+        return None
+    return {
+        "decisions": count,
+        "policy_counts": dict(chosen),
+        "policy_ratios": {action: amount / count for action, amount in chosen.items()},
+        "executed_counts": dict(executed),
+        "executed_ratios": {action: amount / count for action, amount in executed.items()},
+        "policy_by_buffer_remaining": {remaining: dict(counts) for remaining, counts in sorted(by_buffer.items())},
+        "fallback_stop_requests": fallback_requests,
+        "inflight_decisions": inflight_decisions,
+    }
 
 
 def main():
@@ -39,7 +77,8 @@ def main():
             choices.append(dict(model=str(model), metrics=str(metrics), score=validation_score(summary, weights),
                                 SR=summary["SR"], OSR=summary["OSR"], CR=summary["CR"],
                                 E2E=summary["mean_logical_E2E_s"], NE=summary["NE_m"],
-                                overlap=summary.get("flight_edge_overlap_ratio") or 0.0))
+                                overlap=summary.get("flight_edge_overlap_ratio") or 0.0,
+                                scheduler_actions=scheduler_action_distribution(stage/"validation/validation.jsonl")))
         if not choices:
             raise ValueError(f"No valid checkpoint for {seed}")
         asynchronous = [row for row in choices if row["OSR"] > 0 and row["overlap"] > 0.01]
