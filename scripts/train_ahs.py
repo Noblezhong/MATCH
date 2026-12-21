@@ -147,6 +147,71 @@ class AHSRuntimeEnv(gym.Env):
             self.reward_log.close()
 
 
+def initialize_scheduler_policy(ppo, profiles, training_ids, seed):
+    """Warm-start exploration with a simple nonblocking request policy.
+
+    Only observations from the navigation training split are permitted.
+    The actual PPO objective and action masks remain unchanged.
+    """
+    import torch
+
+    groups = defaultdict(list)
+    for profile in profiles:
+        with Path(profile).open() as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    continue
+                record = json.loads(line)
+                if record.get("record_type") != "scheduler":
+                    continue
+                if record["seq_names"][0] not in training_ids:
+                    raise ValueError(f"Warm-start observation outside training split: {profile}")
+                remaining = int(record["buffer_remaining"])
+                inflight = bool(record["inflight"])
+                if remaining == 0:
+                    label = 1 if inflight else 0
+                elif remaining <= 2 and not inflight:
+                    label = 2
+                else:
+                    label = 3
+                mask = record["scheduler_action_mask"]
+                if not mask[label]:
+                    raise ValueError("Warm-start policy violates the scheduler action mask")
+                groups[label].append((record["scheduler_observation"], mask, label))
+    if set(groups) != {0, 1, 2, 3}:
+        raise ValueError(f"Warm-start data does not cover all four actions: {list(groups)}")
+    rng = np.random.default_rng(seed)
+    # Balance the small initialization set across action classes, preventing
+    # frequent continue-only states from overwhelming request examples.
+    sample_count = min(2048, min(len(rows) for rows in groups.values()))
+    if sample_count < 32:
+        raise ValueError("Too few training observations for a scheduler warm start")
+    balanced = [row for action in sorted(groups) for row in
+                (groups[action][i] for i in rng.choice(len(groups[action]), sample_count, replace=False))]
+    observations = np.asarray([row[0] for row in balanced], dtype=np.float32)
+    masks = np.asarray([row[1] for row in balanced], dtype=bool)
+    labels = np.asarray([row[2] for row in balanced])
+    policy = ppo.policy
+    optimizer = torch.optim.Adam(policy.parameters(), lr=0.001)
+    policy.set_training_mode(True)
+    for _ in range(8):
+        indices = rng.permutation(len(labels))
+        for start in range(0, len(indices), 128):
+            batch = indices[start:start+128]
+            distribution = policy.get_distribution(policy.obs_to_tensor(observations[batch])[0],
+                                                   action_masks=masks[batch])
+            loss = -distribution.log_prob(torch.as_tensor(labels[batch], device=policy.device)).mean()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+    policy.set_training_mode(False)
+    with torch.no_grad():
+        distribution = policy.get_distribution(policy.obs_to_tensor(observations)[0], action_masks=masks)
+        predicted = distribution.distribution.probs.argmax(dim=1).cpu().numpy()
+    return {"profiles": [str(path) for path in profiles], "examples_per_action": int(sample_count),
+            "initialization_accuracy": float(np.mean(predicted == labels))}
+
+
 def main():
     import torch
     from sb3_contrib import MaskablePPO
@@ -262,12 +327,17 @@ def main():
                           gamma=0.99, learning_rate=3e-4,
                           ent_coef=float(os.getenv("AHS_ENTROPY_COEF", "0.01")), seed=seed,
                           verbose=1, device="cpu")
+    warmstart = getattr(ppo, "ahs_warmstart", None)
+    if not checkpoint and os.getenv("AHS_WARMSTART_PROFILES"):
+        profiles = json.loads(os.environ["AHS_WARMSTART_PROFILES"])
+        warmstart = initialize_scheduler_policy(ppo, profiles, set(sampler.data), seed)
+    ppo.ahs_warmstart = warmstart
     ppo.ahs_state_version = 2
     ppo.ahs_reward_weights = weights
     (run/f"training_config_{tag}.json").write_text(json.dumps(dict(**provenance, seed=seed, weights=weights,
                                 n_steps=ppo.n_steps, batch_size=ppo.batch_size, gamma=ppo.gamma,
                                 learning_rate=float(ppo.learning_rate), ent_coef=ppo.ent_coef,
-                                total_steps=total_steps, resumed_from=checkpoint,
+                                total_steps=total_steps, resumed_from=checkpoint, warmstart=warmstart,
                                 state_version=2, action_order=["STOP_REQUEST", "STOP_NO_REQUEST",
                                                                "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST"]), indent=2))
     class RecoverableCheckpoint(CheckpointCallback):
