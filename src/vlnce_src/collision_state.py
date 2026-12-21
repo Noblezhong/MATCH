@@ -13,6 +13,16 @@ class AirSimCollisionTracker:
         self.timeout_seen = False
         self.lock = RLock()
 
+    def snapshot(self):
+        with self.lock:
+            return {name: getattr(self, name) for name in
+                    ("initial_raw", "cleared", "airsim_seen", "timeout_seen")}
+
+    def restore(self, snapshot):
+        with self.lock:
+            for name in ("initial_raw", "cleared", "airsim_seen", "timeout_seen"):
+                setattr(self, name, snapshot[name])
+
     def observe(self, raw):
         with self.lock:
             raw = bool(raw)

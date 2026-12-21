@@ -9,6 +9,7 @@ import copy
 import numpy as np
 import cv2
 import os,sys
+import json
 
 import tqdm
 
@@ -558,7 +559,31 @@ class AirVLNSimulatorClientTool:
             logger.error('move to position failed (fallback applied).')
         return result_poses_list
 
+    def _move_waypoints_at_simulator(self, client, waypoints, start_state, target_idx, control_port):
+        # The environment-side service runs the same controller against localhost.
+        # Transport time must not advance the physical simulation at ClockSpeed > 1.
+        if not hasattr(client, "_match_collision_trackers"):
+            client._match_collision_trackers = {}
+        tracker = client._match_collision_trackers.setdefault("", AirSimCollisionTracker())
+        payload = {
+            "scene_port": client.client.address._port,
+            "waypoints": [list(map(float, waypoint[:3])) for waypoint in waypoints],
+            "target_idx": int(target_idx),
+            "speedup": self.fast_eval_speedup,
+            "start_state": {name: list(getattr(start_state, name)) for name in
+                            ("position", "orientation", "linear_velocity", "angular_velocity")},
+            "collision": tracker.snapshot(),
+        }
+        rpc = msgpackrpc.Client(msgpackrpc.Address(client.client.address._host, control_port), timeout=120)
+        try:
+            response = json.loads(rpc.call("execute_velocity_waypoints", json.dumps(payload)))
+        finally:
+            rpc.close()
+        tracker.restore(response["collision"])
+        return response["result"]
+
     def move_path_by_velocity_waypoints(self, waypoints_list, start_states, target_idx=1):
+        control_port = int(os.environ.get("MATCH_WAYPOINT_CONTROL_PORT", "0")) if self.fast_eval else 0
         velocity = 1.0
         control_dt = 0.05
         arrival_radius = 0.2
@@ -570,6 +595,8 @@ class AirVLNSimulatorClientTool:
         yaw_mode = airsim.YawMode(is_rate=False)
 
         def move_path(airsim_client: airsim.VehicleClient, waypoints, start_state):
+            if control_port:
+                return self._move_waypoints_at_simulator(airsim_client, waypoints, start_state, target_idx, control_port)
             results = []
             state_sensor = State(airsim_client)
             imu_sensor = Imu(airsim_client, imu_name='Imu')
@@ -728,6 +755,8 @@ class AirVLNSimulatorClientTool:
             for index_2, _ in enumerate(threads[index_1]):
                 result = threads[index_1][index_2].get_result()
                 if result is None:
+                    if control_port:
+                        raise RuntimeError("Environment-side waypoint control failed; retry episode")
                     error_flag = True
                     # scene wedged (RPC timeouts): no-move fallback keeps training/eval alive
                     result = self._no_move_result(start_states[index_1][index_2])
