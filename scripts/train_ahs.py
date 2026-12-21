@@ -87,11 +87,12 @@ class AHSRuntimeEnv(gym.Env):
     observation_space = gym.spaces.Box(0., 10., shape=(5,), dtype=np.float32)
     action_space = gym.spaces.Discrete(4)
 
-    def __init__(self, runtime, reward_weights):
+    def __init__(self, runtime, reward_weights, reward_log=None):
         super().__init__()
         self.runtime = runtime
         self.weights = reward_weights
         self.current = None
+        self.reward_log = open(reward_log, "a", encoding="utf-8") if reward_log is not None else None
 
     def action_masks(self):
         return np.asarray(self.current["mask"], dtype=bool)
@@ -114,25 +115,36 @@ class AHSRuntimeEnv(gym.Env):
         self.current = current
         time_cost = (current["logical_ms"] - previous["logical_ms"]) / 1000.
         request_cost = current["requests"] - previous["requests"]
-        reward = (self.weights["progress"] * (previous["ne"] - current["ne"])
-                  - self.weights["time"] * time_cost
-                  - self.weights["request"] * request_cost)
+        progress_reward = self.weights["progress"] * (previous["ne"] - current["ne"])
+        time_penalty = self.weights["time"] * time_cost
+        request_penalty = self.weights["request"] * request_cost
+        terminal_reward = 0.0
         terminal = current["terminal"]
         info = dict(uuid=current["uuid"], logical_s=current["logical_ms"]/1000.,
                     time_cost_s=time_cost, request_count=request_cost)
         if terminal:
             end = current["metrics"]
-            reward += (self.weights["success"] if end["success"]
+            terminal_reward += (self.weights["success"] if end["success"]
                        else self.weights["oracle"] if end["oracle_success"]
                        else -self.weights["failure"])
             if end.get("cr_collision", end["collision"]):
-                reward -= self.weights["collision"]
+                terminal_reward -= self.weights["collision"]
             info.update(metrics=end)
+        reward = progress_reward - time_penalty - request_penalty + terminal_reward
+        if self.reward_log is not None:
+            self.reward_log.write(json.dumps(dict(
+                uuid=current["uuid"], action=action, terminal=terminal, logical_ms=current["logical_ms"],
+                progress_reward=progress_reward, time_penalty=time_penalty,
+                request_penalty=request_penalty, terminal_reward=terminal_reward, reward=reward,
+            )) + "\n")
+            self.reward_log.flush()
         observation = np.zeros(5, dtype=np.float32) if terminal else current["observation"]
         return observation, float(reward), terminal, False, info
 
     def close(self):
         self.runtime.close()
+        if self.reward_log is not None:
+            self.reward_log.close()
 
 
 def main():
@@ -205,7 +217,7 @@ def main():
     runtime = iter_evaluate(wrapper, assist, env, run, run/f"train_{tag}.jsonl",
                             run/f"train_{tag}_summary.json", trace, True, mode="match",
                             training=True, batch_selector=sampler, save_trajectories=False)
-    gym_env = AHSRuntimeEnv(runtime, weights)
+    gym_env = AHSRuntimeEnv(runtime, weights, run/f"reward_steps_{tag}.jsonl")
     checkpoint = os.getenv("AHS_RESUME")
     n_steps = int(os.getenv("AHS_ROLLOUT_STEPS", "256"))
     total_steps = int(os.getenv("AHS_TOTAL_STEPS", "10000"))
@@ -233,7 +245,9 @@ def main():
     ppo.ahs_state_version = 2
     ppo.ahs_reward_weights = weights
     (run/f"training_config_{tag}.json").write_text(json.dumps(dict(**provenance, seed=seed, weights=weights,
-                                n_steps=n_steps, total_steps=total_steps, resumed_from=checkpoint,
+                                n_steps=ppo.n_steps, batch_size=ppo.batch_size, gamma=ppo.gamma,
+                                learning_rate=float(ppo.learning_rate), ent_coef=ppo.ent_coef,
+                                total_steps=total_steps, resumed_from=checkpoint,
                                 state_version=2, action_order=["STOP_REQUEST", "STOP_NO_REQUEST",
                                                                "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST"]), indent=2))
     class RecoverableCheckpoint(CheckpointCallback):
