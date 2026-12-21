@@ -223,6 +223,8 @@ def main():
     total_steps = int(os.getenv("AHS_TOTAL_STEPS", "10000"))
     if checkpoint:
         ppo = MaskablePPO.load(checkpoint, env=gym_env, device="cpu")
+        if os.getenv("AHS_ENTROPY_COEF") is not None:
+            ppo.ent_coef = float(os.environ["AHS_ENTROPY_COEF"])
         if getattr(ppo, "ahs_state_version", None) != 2:
             raise ValueError("AHS checkpoint does not use the current state contract")
         rng_path = Path(checkpoint).with_suffix(".rng.json")
@@ -240,7 +242,8 @@ def main():
                 torch.cuda.set_rng_state_all([torch.tensor(v, dtype=torch.uint8) for v in states["cuda"]])
     else:
         ppo = MaskablePPO("MlpPolicy", gym_env, n_steps=n_steps, batch_size=min(64, n_steps),
-                          gamma=0.99, learning_rate=3e-4, ent_coef=0.01, seed=seed,
+                          gamma=0.99, learning_rate=3e-4,
+                          ent_coef=float(os.getenv("AHS_ENTROPY_COEF", "0.01")), seed=seed,
                           verbose=1, device="cpu")
     ppo.ahs_state_version = 2
     ppo.ahs_reward_weights = weights
