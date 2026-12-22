@@ -155,8 +155,10 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed, style="buffer
     """
     import torch
 
-    if style not in ("buffer", "buffer_and_shift"):
+    if style not in ("buffer", "buffer_and_shift", "buffer_and_shift_early"):
         raise ValueError(f"Unknown scheduler initialization style: {style}")
+    uses_shift = style != "buffer"
+    request_threshold = {"buffer": 2, "buffer_and_shift": 3, "buffer_and_shift_early": 4}[style]
     groups = defaultdict(list)
     for profile in profiles:
         with Path(profile).open() as stream:
@@ -170,11 +172,11 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed, style="buffer
                     raise ValueError(f"Warm-start observation outside training split: {profile}")
                 remaining = int(record["buffer_remaining"])
                 inflight = bool(record["inflight"])
-                large_shift = (style == "buffer_and_shift"
+                large_shift = (uses_shift
                                and record["scheduler_observation"][3] * drift_norm_m >= 3.0)
                 if remaining == 0 or large_shift:
                     label = 1 if inflight else 0
-                elif remaining <= (3 if style == "buffer_and_shift" else 2) and not inflight:
+                elif remaining <= request_threshold and not inflight:
                     label = 2
                 else:
                     label = 3
@@ -198,7 +200,7 @@ def initialize_scheduler_policy(ppo, profiles, training_ids, seed, style="buffer
     policy = ppo.policy
     optimizer = torch.optim.Adam(policy.parameters(), lr=0.001)
     policy.set_training_mode(True)
-    for _ in range(64 if style == "buffer_and_shift" else 8):
+    for _ in range(64 if uses_shift else 8):
         indices = rng.permutation(len(labels))
         for start in range(0, len(indices), 128):
             batch = indices[start:start+128]
