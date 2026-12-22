@@ -274,15 +274,29 @@ class VectorEnvUtil:
     def get_obs(self, obs_states) -> Tuple[List[Any], List[Any]]:
         self.obs_states = obs_states
 
-        for index in range(len(obs_states)):
-            _, _, state, _, _ = obs_states[index]
-            self._connection_write_fns[index](
-                (COMMAND_GET_OBS, (index, state))
-            )
+        if args.run_type == "eval" and args.collect_type in ("dagger", "SF"):
+            # Eval's ENV.get_obs_at only reads current terminal flags. Keep
+            # its computation local: transferring the growing SimState history
+            # would repeatedly serialize every recorded image in the episode.
+            env = ENV(self.load_scenes)
+            env.batch = self.batch
+            results = []
+            for index, (_, _, state, _, _) in enumerate(obs_states):
+                local_state = copy.copy(state)
+                # Formatting mutates only the last five observations. Detach
+                # those records so already emitted observations remain stable.
+                local_state.trajectory = state.trajectory[:-5] + copy.deepcopy(state.trajectory[-5:])
+                results.append(env.get_obs_at(index, local_state))
+        else:
+            for index in range(len(obs_states)):
+                _, _, state, _, _ = obs_states[index]
+                self._connection_write_fns[index](
+                    (COMMAND_GET_OBS, (index, state))
+                )
 
-        results = [
-            self._connection_read_fns[index]() for index in range(len(obs_states))
-        ]
+            results = [
+                self._connection_read_fns[index]() for index in range(len(obs_states))
+            ]
 
         obs = []
         sim_states = []

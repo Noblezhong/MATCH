@@ -59,6 +59,7 @@ def read_profiles(directory):
 
 
 def update_terminal_ids(directory, offsets, seen):
+    progressed = False
     for profile in (directory/"profile_logs").glob("*.jsonl"):
         with profile.open() as f:
             f.seek(offsets.get(profile, 0))
@@ -67,11 +68,14 @@ def update_terminal_ids(directory, offsets, seen):
                 if not line.endswith("\n"):
                     break
                 offsets[profile] = f.tell()
-                if '"episode_end"' in line:
+                if '"execution"' in line or '"episode_end"' in line:
                     row = json.loads(line)
-                    if row["record_type"] == "episode_end":
+                    if row["record_type"] == "execution":
+                        progressed = True
+                    elif row["record_type"] == "episode_end":
                         seen.add(row["seq_names"][0])
-    return len(seen)
+                        progressed = True
+    return len(seen), progressed
 
 
 def validate(records, mode):
@@ -172,9 +176,11 @@ def process_mode(config, mode, rows, revision):
             try:
                 while p.poll() is None:
                     time.sleep(15)
-                    count = update_terminal_ids(dest, offsets, seen)
+                    count, progressed = update_terminal_ids(dest, offsets, seen)
+                    if progressed:
+                        last_change = time.monotonic()
                     if count != last_count:
-                        last_count, last_change = count, time.monotonic()
+                        last_count = count
                         write_json(config.scratch/"status.json", dict(state="running", method=mode,
                                    completed=count, expected=284, destination=str(dest)))
                     if time.monotonic() - last_change > config.stall_timeout:
