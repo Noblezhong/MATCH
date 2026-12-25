@@ -501,7 +501,10 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
     from src.vlnce_src.terminal_service import WaypointBuffer, connect_terminal
     terminal = connect_terminal() if mode != "stopgo" else None
     if mode == 'match':
-        from src.vlnce_src.match_runtime import MatchEpisode, NCN_BANDWIDTH_BPS
+        from src.vlnce_src.match_runtime import MatchEpisode
+        ncn_bandwidth_bps = float(args.ncn_bandwidth_threshold_mbps) * 1_000_000.0
+        if not np.isfinite(ncn_bandwidth_bps) or ncn_bandwidth_bps < 0:
+            raise ValueError("NCN bandwidth threshold must be finite and nonnegative")
     model_wrapper.eval()
     summaries = []
     with open(profile_log_path, 'w') as fp:
@@ -556,7 +559,7 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
                         if match is not None:
                             submitted_ms = clock.now_ms
                             bw = bandwidth_trace.bandwidth_at_ms(submitted_ms)
-                            if ncn_client and enable_comm_delay and match.initialized and bw < NCN_BANDWIDTH_BPS:
+                            if ncn_client and enable_comm_delay and match.initialized and bw < ncn_bandwidth_bps:
                                 if reason != 'ncn_recovery':
                                     match.enter_ncn()
                                     buffer.replace([])
@@ -785,7 +788,7 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
                             buffer.replace(match.after_tcm_step(buffer.remaining_points()), preserve_consumed=True)
                         elif source == 'ncn':
                             bw = bandwidth_trace.bandwidth_at_ms(clock.now_ms)
-                            if bw >= NCN_BANDWIDTH_BPS and request('ncn_recovery') and wait(recovery=True):
+                            if bw >= ncn_bandwidth_bps and request('ncn_recovery') and wait(recovery=True):
                                 match.recover()
                         if mode == 'continuous' and request_due(step, chunk_waypoints):
                             request('periodic', obs)

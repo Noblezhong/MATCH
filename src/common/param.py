@@ -59,6 +59,10 @@ class CommonArguments:
     scheduler_illegal_action_penalty: float = field(default=5.0, metadata={"help": "penalty for choosing an illegal action in the current state"})
     scheduler_idle_wait_ms: float = field(default=100.0, metadata={"help": "small hover duration for STOP_NO_REQUEST when no request is in flight"})
     enable_ncn: bool = field(default=False, metadata={"help": "enable local AeroDPO NCN fallback"})
+    ncn_bandwidth_threshold_mbps: float = field(
+        default=25.0,
+        metadata={"help": "NCN enters while bandwidth is below this threshold and recovers at/above it (Mbps)"},
+    )
     ncn_response_ema_alpha: float = field(default=0.5, metadata={"help": "EMA alpha for predicted edge compute time"})
     ncn_response_safety_margin_ms: float = field(default=0.0, metadata={"help": "extra logical-time margin before NCN takeover"})
     ncn_max_consecutive_actions: int = field(default=200, metadata={"help": "safety cap for consecutive NCN actions while edge guidance is pending"})

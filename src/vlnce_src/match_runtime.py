@@ -9,7 +9,6 @@ from src.vlnce_src.closeloop_util import target_distance_increasing_for_10frames
 from src.vlnce_src.trajcorr_apply import TcmRuntime
 from src.vlnce_src.terminal_service import TerminalClient, ahs_action_mask
 
-NCN_BANDWIDTH_BPS = 25_000_000.0
 AHS_ACTIONS = ("STOP_REQUEST", "STOP_NO_REQUEST", "CONTINUE_REQUEST", "CONTINUE_NO_REQUEST")
 
 

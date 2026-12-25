@@ -15,6 +15,7 @@ DATASET_PATH="${DATASET_PATH:-/HDD2/TravelUAV_dataset/TravelUAV_data}"
 EVAL_JSON_PATH="${EVAL_JSON_PATH:-${DATASET_PATH}/data/uav_dataset/seen_valset.json}"
 EVAL_SAVE_PATH="${EVAL_SAVE_PATH:-${ROOT_DIR}/eval_match_ncn_${RUN_ID}}"
 SCHEDULER_MODEL_PATH="${SCHEDULER_MODEL_PATH:-}"
+# With MATCH_TERMINAL_HOST, load PPO on Jetson. Set MATCH_AHS_BACKEND=local for local checkpoint replay.
 
 export NCN_DISABLE_BITSANDBYTES="${NCN_DISABLE_BITSANDBYTES:-1}"
 export PYTHONPATH="${ROOT_DIR}/tools/ncn_python_shim${PYTHONPATH:+:${PYTHONPATH}}"
@@ -31,7 +32,8 @@ exec env CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES}" "${PYTHON_BIN}" -u src/v
   --DDP_MASTER_PORT "${DDP_MASTER_PORT}" --batchSize 1 --always_help True --use_gt True \
   --max_control_steps 1000 --scheduler_max_steps 2000 --max_episodes_per_scene 80 \
   --enable_comm_delay True --fast_eval True --fast_eval_speedup 10 --chunk_waypoints 5 \
-  --trajcorr_mode on --trajcorr_state_shift_threshold_m 2.5 --enable_ncn True \
+  --trajcorr_mode on --trajcorr_state_shift_threshold_m "${TCM_SHIFT_THRESHOLD_M:-2.5}" --enable_ncn True \
+  --ncn_bandwidth_threshold_mbps "${NCN_BANDWIDTH_THRESHOLD_MBPS:-25}" \
   --ncn_max_consecutive_actions "${NCN_MAX_ACTIONS:-200}" \
   --comm_trace_csv_path "${COMM_TRACE_CSV_PATH:-${ROOT_DIR}/bandwidth/ucc4g_bandwidth_trace.csv}" \
   --scheduler_model_path "${SCHEDULER_MODEL_PATH}" \

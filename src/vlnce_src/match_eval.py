@@ -95,13 +95,20 @@ def main():
     model = MatchProfileTravelModelWrapper(model_args=model_args, data_args=data_args, terminal=terminal)
     model.dino_moinitor = DinoMonitor.get_instance()
     assist = Assist(always_help=args.always_help, use_gt=args.use_gt)
-    if terminal is not None:
+    backend = os.getenv("MATCH_AHS_BACKEND", "terminal" if terminal is not None else "local")
+    if backend == "terminal":
+        if terminal is None:
+            raise ValueError("Terminal AHS requires MATCH_TERMINAL_HOST")
+        if args.scheduler_model_path:
+            raise ValueError("Load the checkpoint on Jetson or explicitly set MATCH_AHS_BACKEND=local")
         scheduler = terminal
-    else:
+    elif backend == "local" and args.scheduler_model_path:
         from sb3_contrib import MaskablePPO
         scheduler = MaskablePPO.load(args.scheduler_model_path, device="cpu")
         if getattr(scheduler, "ahs_state_version", None) != 2:
             raise ValueError("AHS checkpoint must use the current state contract")
+    else:
+        raise ValueError("Choose terminal or local with --scheduler_model_path")
     evaluate(
         model, assist, env, args.eval_save_path, profile_dir / f"{label}_{args.make_dir_time}.jsonl",
         profile_dir / f"{label}_{args.make_dir_time}_summary.json", trace,
