@@ -263,6 +263,14 @@ def main():
     validation_method = os.getenv("AHS_VALIDATION_METHOD", "match")
     if validation_method not in ("match", "rule") or (validation_method == "rule" and not validate_only):
         raise ValueError("Rule-based is supported only for fixed validation")
+    validate_full_match = (
+        validate_only
+        and validation_method == "match"
+        and os.getenv("AHS_VALIDATE_FULL_MATCH", "0") == "1"
+    )
+    if validate_full_match:
+        args.trajcorr_mode = os.getenv("AHS_VALIDATE_TCM", "on")
+        args.enable_ncn = os.getenv("AHS_VALIDATE_NCN", "1") == "1"
     if validation_method == "rule":
         from src.model_wrapper.profile_travel_llm import ProfileTravelModelWrapper
         wrapper = ProfileTravelModelWrapper(model_args, data_args)
@@ -278,23 +286,41 @@ def main():
         policy = None
         rule_scheduler = None
         checkpoint = None
+        ncn_client = None
         if validation_method == "match":
             checkpoint = os.environ["AHS_RESUME"]
             policy = MaskablePPO.load(checkpoint, device="cpu")
             if getattr(policy, "ahs_state_version", None) != 2:
                 raise ValueError("AHS checkpoint does not use the current state contract")
+            if validate_full_match and args.enable_ncn:
+                from src.vlnce_src.ncn_service import JetsonNCNClient
+                ncn_client = JetsonNCNClient(
+                    os.getenv("NCN_HOST", "192.168.105.13"),
+                    int(os.getenv("NCN_PORT", "29113")),
+                )
+                ncn_client.check_ready()
         else:
             from src.vlnce_src.rule_based_eval import RuleBasedScheduler
             rule_scheduler = RuleBasedScheduler()
         segment = str(time.time_ns())
         (run/"segments").mkdir(exist_ok=True)
-        (run/f"validation_config_{segment}.json").write_text(json.dumps(
-            dict(**provenance, checkpoint=checkpoint, index=validation_index, method=validation_method), indent=2))
+        validation_config = dict(
+            **provenance, checkpoint=checkpoint, index=validation_index, method=validation_method)
+        if validate_full_match:
+            validation_config.update(
+                full_match=True,
+                trajcorr_mode=args.trajcorr_mode,
+                trajcorr_state_shift_threshold_m=args.trajcorr_state_shift_threshold_m,
+                enable_ncn=args.enable_ncn,
+                ncn_bandwidth_threshold_mbps=args.ncn_bandwidth_threshold_mbps,
+            )
+        (run/f"validation_config_{segment}.json").write_text(json.dumps(validation_config, indent=2))
         from src.vlnce_src.continuous_runtime import evaluate
         try:
             evaluate(wrapper, assist, env, run, run/"segments"/f"attempt_{segment}.jsonl", run/f"validation_summary_{segment}.json",
                      trace, True, mode=validation_method, match_scheduler=policy,
-                     rule_scheduler=rule_scheduler, batch_selector=sampler, save_trajectories=False)
+                     rule_scheduler=rule_scheduler, ncn_client=ncn_client,
+                     batch_selector=sampler, save_trajectories=False)
         finally:
             env.delete_VectorEnvUtil()
         return
