@@ -132,3 +132,39 @@ def estimate_uplink_payload_bits_from_episodes(episodes):
     payload_bits = payload_bytes * 8
     payload_mb = payload_bytes / (1024.0 * 1024.0)
     return payload_bytes, payload_bits, payload_mb
+
+
+class EpisodeBandwidthTrace:
+    """Replay one fixed validation recording and offset for each navigation task."""
+
+    def __init__(self, pairs_path, trace_root):
+        import json
+
+        root = Path(trace_root).resolve()
+        self.pairs = {}
+        self.traces = {}
+        for row in json.loads(Path(pairs_path).read_text()):
+            key = row["uuid"]
+            name = row["trace_file"]
+            path = (root / name).resolve()
+            if not key or key in self.pairs or not path.is_relative_to(root):
+                raise ValueError(f"Invalid episode or trace for {key}")
+            if name not in self.traces:
+                self.traces[name] = BandwidthTrace(path, cycle=True)
+            offset = row["start_second"]
+            if type(offset) is not int or not 0 <= offset < self.traces[name].sample_count:
+                raise ValueError(f"Invalid starting second for {key}")
+            self.pairs[key] = (name, offset)
+        if not self.pairs:
+            raise ValueError("Empty episode network manifest")
+
+    def reset_for_episode(self, seq_name):
+        self.active_file, self.active_start = self.pairs[seq_name]
+        self.active = self.traces[self.active_file]
+        self.active.reset(self.active_start)
+
+    def bandwidth_at_ms(self, elapsed_ms):
+        return self.active.bandwidth_at_ms(elapsed_ms)
+
+    def outage_resume_ms(self, elapsed_ms):
+        return self.active.outage_resume_ms(elapsed_ms)

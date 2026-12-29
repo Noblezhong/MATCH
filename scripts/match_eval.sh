@@ -32,7 +32,7 @@ exec env CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES}" "${PYTHON_BIN}" -u src/v
   --DDP_MASTER_PORT "${DDP_MASTER_PORT}" --batchSize 1 --always_help True --use_gt True \
   --max_control_steps 1000 --scheduler_max_steps 2000 --max_episodes_per_scene 80 \
   --enable_comm_delay True --fast_eval True --fast_eval_speedup 10 --chunk_waypoints 5 \
-  --trajcorr_mode on --trajcorr_state_shift_threshold_m "${TCM_SHIFT_THRESHOLD_M:-2.5}" --enable_ncn True \
+  --trajcorr_mode "${TCM_MODE:-on}" --trajcorr_state_shift_threshold_m "${TCM_SHIFT_THRESHOLD_M:-2.5}" --enable_ncn "${ENABLE_NCN:-True}" \
   --ncn_bandwidth_threshold_mbps "${NCN_BANDWIDTH_THRESHOLD_MBPS:-25}" \
   --ncn_max_consecutive_actions "${NCN_MAX_ACTIONS:-200}" \
   --comm_trace_csv_path "${COMM_TRACE_CSV_PATH:-${ROOT_DIR}/bandwidth/ucc4g_bandwidth_trace.csv}" \

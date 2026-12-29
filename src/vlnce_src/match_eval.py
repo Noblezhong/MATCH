@@ -83,7 +83,12 @@ def main():
     configure_fast_eval_output(args, label)
     profile_dir = Path(args.eval_save_path) / "profile_logs"
     profile_dir.mkdir(parents=True, exist_ok=True)
-    trace = BandwidthTrace(args.comm_trace_csv_path or default_trace_path(), cycle=True)
+    pairs_path = os.getenv("MATCH_NETWORK_PAIRS")
+    if pairs_path:
+        from src.vlnce_src.comm_delay import EpisodeBandwidthTrace
+        trace = EpisodeBandwidthTrace(pairs_path, os.environ["MATCH_TRACE_ROOT"])
+    else:
+        trace = BandwidthTrace(args.comm_trace_csv_path or default_trace_path(), cycle=True)
     setup()
     if not CheckPort():
         raise RuntimeError("AirSim simulator tool is unavailable")
