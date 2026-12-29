@@ -20,6 +20,9 @@ class WaypointControlServer:
         self.scene_ports = range(scene_port, scene_port + scene_count)
         self.simulator_tool = simulator_tool
 
+    def controller_lane(self):
+        return self.scene_ports.start
+
     def ping(self):
         return True
 
@@ -32,7 +35,7 @@ class WaypointControlServer:
             raise ValueError("Unsupported Fast Eval speed")
         client = airsim.MultirotorClient(ip="127.0.0.1", port=port, timeout_value=30)
         tool = self.simulator_tool([{"MACHINE_IP": "127.0.0.1", "open_scenes": [str(port)]}],
-                                   fast_eval=True, fast_eval_speedup=payload["speedup"])
+                                   fast_eval=payload.get("fast_eval", True), fast_eval_speedup=payload["speedup"])
         tool.airsim_clients = [[client]]
         tool.begin_episode_collision_tracking()
         tracker = client._match_collision_trackers[""]

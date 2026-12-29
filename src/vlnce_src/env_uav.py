@@ -17,7 +17,7 @@ from src.common.param import args
 from utils.logger import logger
 from src.vlnce_src.eval_contract import stop_executed_waypoints
 sys.path.append(str(Path(str(os.getcwd())).resolve()))
-from airsim_plugin.AirVLNSimulatorClientTool import AirVLNSimulatorClientTool
+from airsim_plugin.AirVLNSimulatorClientTool import AirVLNSimulatorClientTool, WaypointServiceError
 from utils.env_utils_uav import SimState
 from utils.env_vector_uav import VectorEnvUtil
 RGB_FOLDER = ['frontcamera', 'leftcamera', 'rightcamera', 'rearcamera', 'downcamera']
@@ -251,6 +251,8 @@ class AirVLNENV:
                 )
                 self.simulator_tool.run_call()
                 break
+            except WaypointServiceError:
+                raise
             except Exception as e:
                 logger.error("启动场景失败 {}".format(e))
                 time.sleep(3)
@@ -287,13 +289,22 @@ class AirVLNENV:
                 poses[index_1].append(pose)
                 cnt += 1
 
-        results = self.simulator_tool.setPoses(poses=poses)
-        results = self.simulator_tool.setPoses(poses=poses)
-        results = self.simulator_tool.setPoses(poses=poses)
-        self.simulator_tool.begin_episode_collision_tracking()
-        state_info_results = self.simulator_tool.getSensorInfo()
-        if state_info_results is None:
-            raise RuntimeError("initial AirSim collision baseline unavailable; retry episode")
+        for attempt in range(3):
+            for _ in range(3):
+                self.simulator_tool.setPoses(poses=poses)
+            self.simulator_tool.begin_episode_collision_tracking()
+            state_info_results = self.simulator_tool.getSensorInfo()
+            if state_info_results is None:
+                continue
+            actual = [item["sensors"]["state"]["position"] for row in state_info_results for item in row]
+            if len(actual) != len(start_position_list):
+                continue
+            errors = np.linalg.norm(np.asarray(actual) - np.asarray(start_position_list), axis=1)
+            if np.all(errors <= 0.5):
+                break
+            logger.warning(f"Start position error (m) {errors.tolist()}, attempt {attempt + 1}")
+        else:
+            raise RuntimeError("AirSim initial state invalid; retry episode")
 
         cnt = 0
         for index_1, item in enumerate(self.machines_info):

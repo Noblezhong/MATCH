@@ -1,5 +1,6 @@
 from collections import deque
 import multiprocessing
+import subprocess
 import msgpackrpc
 import time
 import airsim
@@ -109,11 +110,44 @@ class MyThread(threading.Thread):
             return None
 
 
+class WaypointServiceError(RuntimeError):
+    pass
+
+
 class AirVLNSimulatorClientTool:
     AERODPO_ACTION_TIMEOUT_S = 15.0
 
     def __init__(self, machines_info, fast_eval=False, fast_eval_speedup=5.0) -> None:
         self.machines_info = copy.deepcopy(machines_info)
+        try:
+            repo_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            revision = subprocess.run(["git", "-C", repo_path, "rev-parse", "HEAD"],
+                                      capture_output=True, text=True, timeout=3, check=True).stdout.strip()
+            dirty = bool(subprocess.run(["git", "-C", repo_path, "status", "--porcelain"],
+                                        capture_output=True, text=True, timeout=5, check=True).stdout.strip())
+            logger.info(f"benchmark code revision={revision} dirty={dirty}")
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("benchmark code revision unavailable")
+        self.control_ports = []
+        for machine in machines_info:
+            host = machine["MACHINE_IP"]
+            if host in ("localhost", "127.0.0.1", "::1"):
+                self.control_ports.append(0)
+                continue
+            lane = int(machine["SOCKET_PORT"])
+            port = int(os.environ.get("MATCH_WAYPOINT_CONTROL_PORT", lane + 90))
+            if port != lane + 90:
+                raise WaypointServiceError(f"Waypoint service must use port {lane + 90}")
+            rpc = msgpackrpc.Client(msgpackrpc.Address(host, port), timeout=5)
+            try:
+                if rpc.call("controller_lane") != lane + 1:
+                    raise WaypointServiceError("Waypoint service has an incorrect scene range")
+            except Exception as exc:
+                raise WaypointServiceError(f"Waypoint service {host}:{port} unavailable") from exc
+            finally:
+                rpc.close()
+            self.control_ports.append(port)
+            logger.info(f"waypoint controller host={host} lane={lane} port={port} fast={fast_eval} speed={fast_eval_speedup}")
         self.fast_eval = bool(fast_eval)
         self.fast_eval_speedup = float(fast_eval_speedup)
         self.socket_clients = []
@@ -569,7 +603,8 @@ class AirVLNSimulatorClientTool:
             "scene_port": client.client.address._port,
             "waypoints": [list(map(float, waypoint[:3])) for waypoint in waypoints],
             "target_idx": int(target_idx),
-            "speedup": self.fast_eval_speedup,
+            "fast_eval": self.fast_eval,
+            "speedup": self.fast_eval_speedup if self.fast_eval else 1.0,
             "start_state": {name: list(getattr(start_state, name)) for name in
                             ("position", "orientation", "linear_velocity", "angular_velocity")},
             "collision": tracker.snapshot(),
@@ -583,7 +618,7 @@ class AirVLNSimulatorClientTool:
         return response["result"]
 
     def move_path_by_velocity_waypoints(self, waypoints_list, start_states, target_idx=1):
-        control_port = int(os.environ.get("MATCH_WAYPOINT_CONTROL_PORT", "0")) if self.fast_eval else 0
+        control_ports = self.control_ports
         velocity = 1.0
         control_dt = 0.05
         arrival_radius = 0.2
@@ -594,7 +629,7 @@ class AirVLNSimulatorClientTool:
         drivetrain = airsim.DrivetrainType.ForwardOnly
         yaw_mode = airsim.YawMode(is_rate=False)
 
-        def move_path(airsim_client: airsim.VehicleClient, waypoints, start_state):
+        def move_path(airsim_client: airsim.VehicleClient, waypoints, start_state, control_port):
             if control_port:
                 return self._move_waypoints_at_simulator(airsim_client, waypoints, start_state, target_idx, control_port)
             results = []
@@ -709,8 +744,12 @@ class AirVLNSimulatorClientTool:
                 if collision:
                     break
 
-            final_state_info = copy.deepcopy(state_sensor.retrieve()) if self.fast_eval else state_info
             airsim_client.simPause(True)
+            final_state_info = copy.deepcopy(state_sensor.retrieve())
+            results[-1]["sensors"]["state"] = final_state_info
+            if self.fast_eval:
+                pose_samples.append(((int(final_state_info["timestamp"]) - action_sim_start) / 1e6,
+                                     list(final_state_info["position"][:3])))
             action_wall_ms = (time.perf_counter() - action_wall_start) * 1000.0
             action_sim_ms = (
                 max(0.0, (int(final_state_info['timestamp']) - action_sim_start) / 1e6)
@@ -737,6 +776,7 @@ class AirVLNSimulatorClientTool:
                             self.airsim_clients[index_1][index_2],
                             waypoints_list[index_1][index_2],
                             start_states[index_1][index_2],
+                            control_ports[index_1],
                         ),
                     )
                 )
@@ -749,23 +789,15 @@ class AirVLNSimulatorClientTool:
                 threads[index_1][index_2].join()
 
         result_poses_list = []
-        error_flag = False
         for index_1, _ in enumerate(threads):
             result_poses_list.append([])
             for index_2, _ in enumerate(threads[index_1]):
                 result = threads[index_1][index_2].get_result()
                 if result is None:
-                    if control_port:
-                        raise RuntimeError("Environment-side waypoint control failed; retry episode")
-                    error_flag = True
-                    # scene wedged (RPC timeouts): no-move fallback keeps training/eval alive
-                    result = self._no_move_result(start_states[index_1][index_2])
-                    logger.warning('move path by velocity waypoints failed (scene wedged), no-move fallback applied')
+                    raise RuntimeError("Waypoint control failed; retry episode")
                 result_poses_list[index_1].append(result)
                 thread_results.append(threads[index_1][index_2].flag_ok)
         threads = []
-        if error_flag:
-            logger.error('move path by velocity waypoints failed (fallback applied).')
         return result_poses_list
     
     def setPoses(self, poses: list) -> bool:

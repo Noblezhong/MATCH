@@ -59,6 +59,7 @@ class VelocityWaypointSettleTest(unittest.TestCase):
             tool = client_module.AirVLNSimulatorClientTool.__new__(
                 client_module.AirVLNSimulatorClientTool
             )
+            tool.control_ports = [0]
             tool.fast_eval = True
             tool.fast_eval_speedup = 10.0
             fake_client = _FakeClient()
