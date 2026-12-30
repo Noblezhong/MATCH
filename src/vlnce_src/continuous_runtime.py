@@ -594,7 +594,7 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
                             raise RuntimeError(f'Edge returned an empty trajectory for request {r.request_id}')
                         fields = {}
                         if pose_history is not None:
-                            return_ms = getattr(r, "coarse_ready_logical_ms", r.ready_logical_ms)
+                            return_ms = r.ready_logical_ms if mode == "rule" else getattr(r, "coarse_ready_logical_ms", r.ready_logical_ms)
                             return_pose, interpolated = pose_history.at(return_ms)
                             fields.update(
                                 action_age_ms=max(0.0, return_ms - r.observation_logical_ms),
@@ -694,9 +694,12 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
                                     continue
                         elif mode == 'rule':
                             remaining = buffer.remaining
-                            space_shift = float(np.linalg.norm(
-                                np.asarray(active.observation_pose) - state.current_sim_pose(),
-                            ))
+                            with planner._changed:
+                                pending = [job.snapshot for job in planner.jobs
+                                           if job.snapshot.request_id > planner._latest_applied_id]
+                                reference = max(pending, key=lambda snap: snap.request_id, default=None)
+                            space_shift = (math.dist(reference.observation_pose, state.current_sim_pose())
+                                           if reference is not None else 0.0)
                             reason, move = buffer.rule_decision(space_shift)
                             reuse = getattr(state, '_boundary_obs_ms', None)
                             if reason:
@@ -719,6 +722,7 @@ def iter_evaluate(model_wrapper, assist, eval_env, eval_save_dir, profile_log_pa
                                 record_type='scheduler', scheduler_action=action,
                                 control_step=step, buffer_remaining=remaining,
                                 state_drift_m=space_shift, request_reason=reason,
+                                shift_request_id=reference.request_id if reference else None,
                                 **clock.metadata(),
                             ))
                             if not move:
