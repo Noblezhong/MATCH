@@ -292,6 +292,11 @@ class AirVLNENV:
         for attempt in range(3):
             for _ in range(3):
                 self.simulator_tool.setPoses(poses=poses)
+            # A paused kinematics read can report the new start while the
+            # simulator still holds the previous episode's vehicle pose.
+            if not self.simulator_tool.verify_reset_positions(poses):
+                logger.warning(f"Simulator pose inconsistent after reset, attempt {attempt + 1}")
+                continue
             self.simulator_tool.begin_episode_collision_tracking()
             state_info_results = self.simulator_tool.getSensorInfo()
             if state_info_results is None:
