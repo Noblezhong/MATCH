@@ -718,6 +718,24 @@ class AirVLNSimulatorClientTool:
             logger.error('move path by velocity waypoints failed (fallback applied).')
         return result_poses_list
     
+    def verify_reset_positions(self, poses):
+        for clients, targets in zip(self.airsim_clients, poses):
+            for client, target in zip(clients, targets):
+                try:
+                    client.simContinueForFrames(2)
+                    deadline = time.monotonic() + 2.0
+                    while not client.simIsPause():
+                        if time.monotonic() >= deadline:
+                            return False
+                        time.sleep(0.001)
+                finally:
+                    client.simPause(True)
+                actual = client.simGetVehiclePose().position
+                if not np.linalg.norm(np.asarray(list(actual)) - list(target.position)) <= 0.5:
+                    logger.warning(f"Reset target {target.position}, simulator pose {actual}")
+                    return False
+        return True
+
     def setPoses(self, poses: list) -> bool:
         def _setPoses(airsim_client: airsim.VehicleClient, pose: airsim.Pose) -> None:
             if airsim_client is None:

@@ -326,33 +326,21 @@ class AirVLNENV:
                 poses[index_1].append(pose)
                 cnt += 1
 
-        results = self.simulator_tool.setPoses(poses=poses)
-        results = self.simulator_tool.setPoses(poses=poses)
-        results = self.simulator_tool.setPoses(poses=poses)
-        state_info_results = self.simulator_tool.getSensorInfo()
-        if state_info_results is None:
-            # scene(s) wedged at episode start: seed trajectory from spawn pose instead of dying
-            logger.warning('getSensorInfo failed (scene wedged), seeding trajectory from spawn pose')
-            state_info_results = []
-            _c0 = 0
-            for _i1, _item in enumerate(self.machines_info):
-                state_info_results.append([])
-                for _i2 in range(len(_item['open_scenes'])):
-                    _p, _r = start_position_list[_c0], start_rotation_list[_c0]
-                    state_info_results[_i1].append({'sensors': {'state': {
-                        'position': list(_p), 'orientation': list(_r),
-                        'linear_velocity': [0.0, 0.0, 0.0], 'linear_acceleration': [0.0, 0.0, 0.0],
-                        'angular_velocity': [0.0, 0.0, 0.0], 'angular_acceleration': [0.0, 0.0, 0.0],
-                        'collision': {'has_collided': False, 'object_name': ''},
-                        'gps_location': [0.0, 0.0, 0.0], 'timestamp': 0,
-                    }, 'imu': {
-                        'time_stamp': 0,
-                        'rotation': [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                        'orientation': [0.0, 0.0, 0.0, 1.0],
-                        'linear_acceleration': [0.0, 0.0, 0.0],
-                        'angular_velocity': [0.0, 0.0, 0.0],
-                    }}})
-                    _c0 += 1
+        for attempt in range(3):
+            for _ in range(3):
+                self.simulator_tool.setPoses(poses=poses)
+            if not self.simulator_tool.verify_reset_positions(poses):
+                continue
+            state_info_results = self.simulator_tool.getSensorInfo()
+            if state_info_results is None:
+                continue
+            positions = [item["sensors"]["state"]["position"] for row in state_info_results for item in row]
+            if len(positions) == len(start_position_list) and np.all(
+                np.linalg.norm(np.asarray(positions) - np.asarray(start_position_list), axis=1) <= 0.5
+            ):
+                break
+        else:
+            raise RuntimeError("AirSim initial state invalid after three attempts")
 
         cnt = 0
         for index_1, item in enumerate(self.machines_info):
